@@ -5105,7 +5105,7 @@ def new_booking(vendor_id):
         flex_occurrences = []
         flex_previous = None
         if str(data.get("timingMode") or "").strip().lower() == "flex":
-            from controllers.flex_booking_controller import parse_request as flex_parse, previous_flex_booking
+            from controllers.flex_booking_controller import parse_request as flex_parse, previous_flex_booking, extension_grace
             from services import flex_booking
             flex_settings, flex_game, flex_start, flex_minutes = flex_parse(vendor_id, data)
             if desk_mode == 'pass':
@@ -5113,7 +5113,8 @@ def new_booking(vendor_id):
             if data.get("extendsBookingId"):
                 flex_previous = previous_flex_booking(vendor_id, data["extendsBookingId"], flex_start)
             flex_plan, flex_occurrences = flex_booking.plan_window(
-                vendor_id, flex_game.id, flex_start, flex_minutes, flex_settings)
+                vendor_id, flex_game.id, flex_start, flex_minutes, flex_settings,
+                past_grace=extension_grace(flex_previous))
             booked_date = flex_plan.base.day.isoformat()
             slot_ids, invalid_slot_ids = [flex_plan.base.slot_id], []
             console_type = console_type or flex_game.game_name

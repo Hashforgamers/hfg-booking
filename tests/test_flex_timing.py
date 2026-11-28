@@ -130,6 +130,25 @@ def test_start_in_past_and_finished_windows_are_refused():
     assert ft.build_plan(hourly(), at(10, 12), 60, ON, now=at(10, 30)).start == at(10, 12)
 
 
+def test_running_session_extension_may_start_at_its_past_end():
+    # Booked until 10:00, now 10:36 (overtime): the extension starts at 10:00 so it covers
+    # the 36 minutes once; checkout then prices overtime from the chained end only.
+    plan = ft.build_plan(hourly(), at(10), 96, ON, now=at(10, 36), past_grace=ft.EXTENSION_PAST_GRACE)
+    assert plan.start == at(10) and plan.end == at(11, 36)
+    with pytest.raises(ft.FlexError) as err:
+        ft.build_plan(hourly(), at(10), 96, ON, now=at(10, 36))
+    assert err.value.code == "start_in_past"
+
+
+def test_extension_grace_only_for_running_bookings():
+    pytest.importorskip("flask_mail")  # the controller pulls in the app's extensions
+    import importlib
+    ctrl = importlib.import_module("controllers.flex_booking_controller")
+    assert ctrl.extension_grace({"book_status": "current"}) == ft.EXTENSION_PAST_GRACE
+    assert ctrl.extension_grace({"book_status": "upcoming"}) is None
+    assert ctrl.extension_grace(None) is None
+
+
 # Pricing fallback.
 def test_fallback_price_prorates_in_steps_and_caps_at_whole_slots():
     assert ft.fallback_price(120, 100, 60, 15) == Decimal("200.00")
