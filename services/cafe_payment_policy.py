@@ -7,6 +7,10 @@ from services.payment_methods import canonical_method, require_method
 
 
 PLATFORM_PURPOSES = ('wallet_topup', 'game_pass', 'tournament_entry')
+SEPARATE_FOOD_CHECKOUT_MESSAGE = (
+    "Food at this cafe is set to be paid to a separate food vendor, so it can't go on the gaming bill. "
+    "To add food to bills, go to Settings \u2192 Payments \u2192 Food payment collection and choose 'Cafe collects payment'."
+)
 
 
 def platform_order_purpose(body):
@@ -89,6 +93,8 @@ def enforce_cafe_payment_policy():
         row = db.session.execute(text('SELECT settings FROM cafe_payment_policies WHERE vendor_id=:vid'), {'vid':vid}).first()
         if row and endpoint in food:
             settings = row[0]
-            if not settings.get('food_ordering') or settings.get('food_collection') == 'vendor':
-                return jsonify(message='Food has a separate store checkout at this cafe.', code='separate_food_checkout'), 403
+            # food_ordering only governs gamer self-ordering; staff may still bill food
+            # unless a separate food vendor collects payment directly.
+            if (settings or {}).get('food_collection') == 'vendor':
+                return jsonify(message=SEPARATE_FOOD_CHECKOUT_MESSAGE, code='separate_food_checkout'), 403
     return None
