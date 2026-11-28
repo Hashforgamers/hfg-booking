@@ -72,7 +72,7 @@ def env(monkeypatch):
         pkg.__path__ = [str(ROOT / name)]
         monkeypatch.setitem(sys.modules, name, pkg)
     for name in ("services.flex_booking", "services.flex_timing", "services.slot_capacity", "services.desk_pricing",
-                 "controllers.desk_operations", "controllers.flex_booking_controller"):
+                 "controllers.desk_operations", "controllers.flex_booking_controller", "services.desk_consoles"):
         monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.setitem(sys.modules, "db", _module("db", __path__=[]))
     monkeypatch.setitem(sys.modules, "db.extensions", _module("db.extensions", db=db))
@@ -292,6 +292,22 @@ def test_extension_quote_marginal_price_and_conflict_offer(env):
     slot_booking(env, 12, console=11, user=9)
     blocked = quote(env, 11, 12, 60, extendsBookingId=bid).json
     assert blocked["available"] is False and blocked["stations"][0]["max_minutes_available"] == 48
+
+
+# Extending your own session: its QR/kiosk claim on the same PC is not a conflict; someone else's is.
+def test_extension_ignores_own_claim_but_not_another_players(env):
+    enable(env)
+    bid, _, _ = create_flex(env, 10, 12, 60, consoles=[11], status="current")
+    env.db.session.execute(text("ALTER TABLE cafe_play_sessions ADD COLUMN booking_ids json"))
+    left = datetime.combine(D, time(4, 42))   # 10:12 IST in UTC
+    env.db.session.execute(text("""INSERT INTO cafe_play_sessions(console_claim,started_at,ends_at,booking_ids)
+        VALUES(11,:l,:r,CAST(:b AS json))"""), {"l": left, "r": left + timedelta(hours=2), "b": "[%d]" % bid})
+    env.db.session.commit()
+    body = quote(env, 11, 12, 30, extendsBookingId=bid).json
+    assert body["available"] is True and body["stations"][0]["console_id"] == 11
+    env.db.session.execute(text("UPDATE cafe_play_sessions SET booking_ids='[999]'"))
+    env.db.session.commit()
+    assert quote(env, 11, 12, 30, extendsBookingId=bid).json["available"] is False
 
 
 # Scenario 6: early end / cancel releases every hold; legacy bookings are untouched no-ops.
