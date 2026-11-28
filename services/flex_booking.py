@@ -135,6 +135,12 @@ def _ids(value):
     return {int(x) for x in value if str(x).lstrip("-").isdigit()}
 
 
+def _claim_bookings_sql():
+    has = db.session.execute(text("""SELECT 1 FROM information_schema.columns WHERE table_name='cafe_play_sessions'
+        AND column_name='booking_ids' AND table_schema=ANY(current_schemas(false))""")).first()
+    return "booking_ids" if has else "NULL AS booking_ids"
+
+
 def console_busy(vendor_id, console_ids, start, end, now, exclude_booking_ids=()):
     """Busy intervals per console from dashboard rows (slot or flex windows) and QR claims."""
     wanted = {int(c) for c in console_ids}
@@ -163,8 +169,11 @@ def console_busy(vendor_id, console_ids, start, end, now, exclude_booking_ids=()
         claims = db.session.execute(text("""SELECT console_claim,
               ((COALESCE(started_at,created_at) AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata') AS left_edge,
               ((COALESCE(ends_at,booking_end,deadline+minutes*interval '1 minute') AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata') AS right_edge
-            FROM cafe_play_sessions WHERE console_claim=ANY(:ids)"""), {"ids": sorted(wanted)}).mappings()
+            , {own} FROM cafe_play_sessions WHERE console_claim=ANY(:ids)""".format(own=_claim_bookings_sql())),
+            {"ids": sorted(wanted)}).mappings()
         for claim in claims:
+            if excluded and excluded & _ids(claim.get("booking_ids")):
+                continue  # the extended booking's own QR/kiosk session
             left, right = claim["left_edge"], claim["right_edge"]
             if left is None:
                 continue

@@ -87,6 +87,25 @@ def require_vendor_permission(*permissions):
     return decorate
 
 
+def request_permits(vendor_id, *permissions):
+    """True when this request carries a valid staff/owner token for the cafe with one of
+    the permissions. For endpoints that stay public but may add staff-only fields."""
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return False
+    try:
+        claims = jwt.decode(auth[7:], current_app.config["JWT_SECRET_KEY"], algorithms=["HS256"],
+                            options={"require": ["exp", "iat"], "verify_sub": False})
+    except jwt.InvalidTokenError:
+        return False
+    if not permits(claims, int(vendor_id), permissions):
+        return False
+    if claims.get("scope") == "vendor_access":
+        return bool(db.session.execute(text('SELECT 1 FROM cafe_staff_sessions WHERE jti=:jti AND closed_at IS NULL AND expires_at>CURRENT_TIMESTAMP'),
+                                       {'jti': claims.get('jti')}).first())
+    return True
+
+
 def internal_booking_headers(vendor_id, booking_id, action):
     now = int(time.time())
     token = jwt.encode({'scope':'booking_action', 'vendor_id':int(vendor_id),

@@ -5044,15 +5044,16 @@ def get_vendor_bookings(vendor_id):
 
 @booking_blueprint.route('/newBooking/vendor/<int:vendor_id>', methods=['POST'])
 @require_vendor_permission("booking.manage")
-def new_booking(vendor_id):
+def new_booking(vendor_id, payload=None):
     """
     Creates a new booking for the given vendor with optional extra services/meals
-    Supports both regular and private booking modes via toggle
+    Supports both regular and private booking modes via toggle.
+    payload: server-built body (the extend endpoint); otherwise the request JSON.
     """
     started_at = time.perf_counter()
     try:
         current_app.logger.info("New Booking Triggered")
-        data = request.get_json(silent=True) or {}
+        data = payload if isinstance(payload, dict) else (request.get_json(silent=True) or {})
 
         console_type = data.get("consoleType")
         name = str(data.get("name") or "").strip()
@@ -5549,7 +5550,7 @@ def new_booking(vendor_id):
                 else:
                     flex_console_ids, _ = flex_booking.pick_consoles(
                         vendor_id, available_game.id, flex_plan, slot_units_required, requested_consoles,
-                        exclude_booking_ids=[flex_previous["book_id"]] if flex_previous else ())
+                        exclude_booking_ids=(flex_previous.get("chain") or [flex_previous["book_id"]]) if flex_previous else ())
 
         # ✅ MODIFIED: Use BookingService.create_booking with booking_mode
         bookings = []
@@ -5776,9 +5777,16 @@ def new_booking(vendor_id):
             desk_spans = [(flex_plan.start, flex_plan.end)] if flex_plan else desk_windows(booked_date_obj,runtime_slot_map.values())
             desk_now = datetime.now(IST).replace(tzinfo=None)
             requested_desk = data.get("deskConsoleIds") or data.get("flexConsoleIds")
+            desk_skip = ()
+            if flex_previous:
+                # An extension continues on the player's own console; its own chain is not a conflict.
+                from services.desk_consoles import chain_ids as desk_chain_ids
+                desk_skip = desk_chain_ids(vendor_id, flex_previous["book_id"])
+                if not requested_desk and int(flex_previous.get("console_id") or -1) > 0:
+                    requested_desk = [int(flex_previous["console_id"])]
             if assign_later and not requested_desk and min(start for start, _ in desk_spans) > desk_now:
                 # Hold the device type only; the start dialog offers this rate card's free consoles.
-                if len(desk_available(vendor_id,available_game.id,selected_desk_card["definition"],desk_spans,lock=True)) < quantity:
+                if len(desk_available(vendor_id,available_game.id,selected_desk_card["definition"],desk_spans,lock=True,exclude_booking_ids=desk_skip)) < quantity:
                     raise ValueError('The selected consoles are unavailable or incompatible. Refresh and choose available consoles.')
                 pool = [int(c) for c in selected_desk_card["definition"].get("console_ids", [])]
                 if squad_enabled:
@@ -5789,12 +5797,18 @@ def new_booking(vendor_id):
                     booking.squad_details = details
             else:
                 desk_console_ids = reserve_desk_consoles(vendor_id,available_game.id,selected_desk_card["definition"],
-                    desk_spans,quantity,requested_desk)
+                    desk_spans,quantity,requested_desk,exclude_booking_ids=desk_skip)
                 for booking in bookings:
                     details = dict(booking.squad_details or {})
                     details["desk_console_ids"] = desk_console_ids
                     details["assigned_console_ids"] = desk_console_ids
                     booking.squad_details = details
+        if flex_previous:
+            # Additive marker: the kiosk joins an explicit extension onto the running PC session.
+            for booking in bookings:
+                details = dict(booking.squad_details or {})
+                details["extends_booking_id"] = int(flex_previous["book_id"])
+                booking.squad_details = details
         if assign_later:
             if squad_enabled:
                 normalized_squad_details["assign_later"] = True
@@ -8831,9 +8845,13 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
     try:
         current_app.logger.info(f"Fetching pending pay at cafe bookings for vendor {vendor_id}")
         force_refresh = str(request.args.get("refresh") or request.args.get("no_cache") or "").strip().lower() in {"1", "true", "yes"}
+        from services.vendor_access import request_permits
+        # Contact details only for signed-in staff of this cafe; the public shape is unchanged.
+        with_contact = request_permits(vendor_id, "booking.manage")
         cache_key = (
             f"pay-at-cafe|v:{int(vendor_id)}|pending"
             f"|q:{request.query_string.decode('utf-8')}"
+            f"{'|staff' if with_contact else ''}"
         )
         if not force_refresh:
             cached = _read_cache_get(cache_key)
@@ -8878,6 +8896,12 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
         stale_skipped = []
         auto_rejected_ids = []
         now_ist = datetime.now(IST)
+        # Additive for the dashboard card: a contact to show when the profile name is a generated handle.
+        user_ids = {int(row.userId) for row in pending_bookings if row and row.userId} if with_contact else set()
+        contacts = {
+            int(c.parent_id): c for c in ContactInfo.query.filter(
+                ContactInfo.parent_type == "user", ContactInfo.parent_id.in_(user_ids)).all()
+        } if user_ids else {}
         for booking in pending_bookings:
             try:
                 if booking.emitted_at:
@@ -8990,9 +9014,20 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
                         "slot_ids": [booking.slotId],
                         "slot_count": 1,
                         "total_amount": round(unit_total, 2),
+                        # Additive fields (dashboard Pay at Cafe card); older readers ignore them.
+                        **({"customer_phone": public_phone(getattr(contacts.get(int(booking.userId or 0)), "phone", None)) or None,
+                            "customer_email": public_email(getattr(contacts.get(int(booking.userId or 0)), "email", None)) or None}
+                           if with_contact else {}),
+                        "assigned_console_ids": [int(c) for c in (details.get("assigned_console_ids") or details.get("desk_console_ids") or []) if str(c).lstrip("-").isdigit() and int(c) > 0],
+                        "start_time_24": booking.start_time.strftime('%H:%M') if booking.start_time else None,
+                        "end_time_24": booking.end_time.strftime('%H:%M') if booking.end_time else None,
                     }
                 else:
                     existing = notifications_by_key[key]
+                    if booking.start_time and (not existing.get("start_time_24") or booking.start_time.strftime('%H:%M') < existing["start_time_24"]):
+                        existing["start_time_24"] = booking.start_time.strftime('%H:%M')
+                    if booking.end_time and (not existing.get("end_time_24") or booking.end_time.strftime('%H:%M') > existing["end_time_24"]):
+                        existing["end_time_24"] = booking.end_time.strftime('%H:%M')
                     existing["booking_ids"].append(booking.bookingId)
                     existing["slot_ids"].append(booking.slotId)
                     existing["slot_count"] = len(existing["booking_ids"])

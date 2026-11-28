@@ -32,7 +32,22 @@ def windows(day, slots):
     return result
 
 
-def available(vendor, game, definition, spans, lock=False):
+def chain_ids(vendor, booking_id):
+    """The booking being extended plus the rest of its live chain (same player, same console,
+    still current/upcoming). None of these is a conflict for its own extension."""
+    row=db.session.execute(text(f'''SELECT book_id,user_id,console_id FROM VENDOR_{int(vendor)}_DASHBOARD WHERE book_id=:b'''),dict(b=int(booking_id))).mappings().first()
+    if not row:return [int(booking_id)]
+    rest=db.session.execute(text(f'''SELECT book_id FROM VENDOR_{int(vendor)}_DASHBOARD
+        WHERE user_id=:u AND console_id=:c AND book_status IN ('current','upcoming')'''),dict(u=row['user_id'],c=row['console_id'])).scalars().all()
+    return sorted({int(booking_id),*[int(b) for b in rest]})
+
+
+def available(vendor, game, definition, spans, lock=False, exclude_booking_ids=()):
+    """Linked consoles free for every span. exclude_booking_ids are an extension's own
+    bookings: they (and a QR/kiosk claim made for them) are not a conflict."""
+    skip=[int(b) for b in exclude_booking_ids]
+    claim_has_bookings=bool(skip) and bool(db.session.execute(text('''SELECT 1 FROM information_schema.columns
+        WHERE table_name='cafe_play_sessions' AND column_name='booking_ids' AND table_schema=ANY(current_schemas(false))''')).first())
     validate_mapping(vendor,game,definition)
     mapped=set(definition.get('console_ids',[]))
     if not mapped:raise ValueError('Link physical consoles to this rate card in Console Pricing before booking.')
@@ -49,25 +64,48 @@ def available(vendor, game, definition, spans, lock=False):
             conflict=db.session.execute(text(f'''SELECT 1 FROM VENDOR_{int(vendor)}_DASHBOARD d
                 LEFT JOIN bookings b ON b.id=d.book_id
                 WHERE d.book_status IN ('current','upcoming')
+                  AND NOT (d.book_id = ANY(CAST(:skip AS integer[])))
                   AND (d.console_id=:c OR COALESCE(b.squad_details::jsonb->'assigned_console_ids','[]'::jsonb) @> to_jsonb(CAST(:c AS integer)))
                   AND (d.book_status='current' OR (d.date+d.start_time<:end AND :start<d.date+d.end_time+
-                    CASE WHEN d.end_time<=d.start_time THEN interval '1 day' ELSE interval '0 day' END)) LIMIT 1'''),dict(c=cid,start=start,end=end)).first()
+                    CASE WHEN d.end_time<=d.start_time THEN interval '1 day' ELSE interval '0 day' END)) LIMIT 1'''),dict(c=cid,start=start,end=end,skip=skip)).first()
             if conflict:break
             # QR/kiosk claims share the same physical devices.
-            conflict=db.session.execute(text('''SELECT 1 FROM cafe_play_sessions WHERE console_claim=:c
+            own_claim='''AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(booking_ids::jsonb,'[]'::jsonb)) e
+                                WHERE e ~ '^[0-9]+$' AND CAST(e AS integer) = ANY(CAST(:skip AS integer[])))''' if skip and claim_has_bookings else ''
+            conflict=db.session.execute(text(f'''SELECT 1 FROM cafe_play_sessions WHERE console_claim=:c {own_claim}
                 AND :start < ((COALESCE(ends_at,booking_end,deadline+minutes*interval '1 minute') AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata')
-                AND ((COALESCE(started_at,created_at) AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata') < :end LIMIT 1'''),dict(c=cid,start=start,end=end)).first()
+                AND ((COALESCE(started_at,created_at) AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata') < :end LIMIT 1'''),dict(c=cid,start=start,end=end,skip=skip)).first()
             if conflict:break
         if not conflict:result.append(row)
     return result
 
 
-def reserve(vendor,game,definition,spans,quantity,requested=None):
+def blocking_start(vendor, console_id, spans, exclude_booking_ids=()):
+    """Start (IST) of the first other booking holding this console inside the spans."""
+    found=[]
+    for start,end in spans:
+        at=db.session.execute(text(f'''SELECT d.date+d.start_time FROM VENDOR_{int(vendor)}_DASHBOARD d
+            LEFT JOIN bookings b ON b.id=d.book_id
+            WHERE d.book_status IN ('current','upcoming') AND NOT (d.book_id = ANY(CAST(:skip AS integer[])))
+              AND (d.console_id=:c OR COALESCE(b.squad_details::jsonb->'assigned_console_ids','[]'::jsonb) @> to_jsonb(CAST(:c AS integer)))
+              AND d.date+d.start_time<:end AND :start<d.date+d.end_time+
+                CASE WHEN d.end_time<=d.start_time THEN interval '1 day' ELSE interval '0 day' END
+            ORDER BY 1 LIMIT 1'''),dict(c=int(console_id),start=start,end=end,skip=[int(b) for b in exclude_booking_ids])).scalar()
+        if at is not None:found.append(at)
+    return min(found) if found else None
+
+
+def reserve(vendor,game,definition,spans,quantity,requested=None,exclude_booking_ids=()):
     guard=db.session.execute(text("SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass(:table) AND tgname='desk_assignment_guard' AND tgenabled<>'D'"),dict(table=f"vendor_{int(vendor)}_dashboard")).first()
     if not guard:raise ValueError("Apply the console-assignment migration for this cafe before booking linked consoles.")
-    rows=available(vendor,game,definition,spans,lock=True)
+    rows=available(vendor,game,definition,spans,lock=True,exclude_booking_ids=exclude_booking_ids)
     candidates={row['id'] for row in rows}
     ids=requested if requested else [row['id'] for row in rows[:quantity]]
     if not isinstance(ids,list) or len(ids)!=quantity or len(set(ids))!=quantity or any(type(cid) is not int or cid not in candidates for cid in ids):
+        if exclude_booking_ids and isinstance(ids,list) and len(ids)==1 and type(ids[0]) is int:
+            # Extending a session: say when the next player holds this station.
+            at=blocking_start(vendor,ids[0],spans,exclude_booking_ids)
+            if at is not None:
+                raise ValueError(f"This station is booked by another player from {at.strftime('%I:%M %p').lstrip('0')}.")
         raise ValueError('The selected consoles are unavailable or incompatible. Refresh and choose available consoles.')
     return ids

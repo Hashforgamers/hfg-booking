@@ -122,7 +122,9 @@ def previous_flex_booking(vendor_id, booking_id, start):
     if start != right:
         raise FlexError(f"An extension starts when the booking ends ({ft.clock(right)}).", 409, "extension_gap",
                         start_at=ft.iso(right))
-    return dict(row, minutes=ft.minutes_between(left, right))
+    from services.desk_consoles import chain_ids
+    # Its own live chain (earlier back-to-back parts still 'current') is not a conflict either.
+    return dict(row, minutes=ft.minutes_between(left, right), chain=chain_ids(vendor_id, row["book_id"]))
 
 
 def extension_grace(previous):
@@ -153,7 +155,7 @@ def build_quote(vendor_id, data, now=None):
     except FlexError as error:
         error.details.setdefault("stations", [])
         raise
-    exclude = [previous["book_id"]] if previous else []
+    exclude = list(previous.get("chain") or [previous["book_id"]]) if previous else []
     stations = flex_booking.stations(vendor_id, game.id, plan, now, exclude)
     if previous and previous["console_id"] and int(previous["console_id"]) > 0:
         stations = [s for s in stations if s["console_id"] == int(previous["console_id"])]
