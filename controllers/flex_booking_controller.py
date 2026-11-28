@@ -125,6 +125,11 @@ def previous_flex_booking(vendor_id, booking_id, start):
     return dict(row, minutes=ft.minutes_between(left, right))
 
 
+def extension_grace(previous):
+    """A running session (book_status current) may be extended from its booked end, overtime included."""
+    return ft.EXTENSION_PAST_GRACE if previous and previous.get("book_status") == "current" else None
+
+
 def parse_request(vendor_id, data, now=None):
     settings = flex_booking.require_enabled(vendor_id)
     game = _game(vendor_id, data.get("gameId") if data.get("gameId") is not None else data.get("game_id"))
@@ -143,7 +148,8 @@ def build_quote(vendor_id, data, now=None):
     if data.get("extendsBookingId"):
         previous = previous_flex_booking(vendor_id, data["extendsBookingId"], start)
     try:
-        plan, occurrences = flex_booking.plan_window(vendor_id, game.id, start, minutes, settings, squad["units"], now)
+        plan, occurrences = flex_booking.plan_window(vendor_id, game.id, start, minutes, settings, squad["units"], now,
+                                                     past_grace=extension_grace(previous))
     except FlexError as error:
         error.details.setdefault("stations", [])
         raise

@@ -348,13 +348,19 @@ class Plan:
                  "end_time": clock(o.end), "available_slot": o.available} for o in self.consumed]
 
 
-def build_plan(occurrences, start, minutes, settings, units=1, now=None):
+# An extension of a session that is still running may start at its booked end
+# even when that end has passed (overtime), so the extra time covers the
+# overtime once instead of the overtime being billed again at checkout.
+EXTENSION_PAST_GRACE = timedelta(hours=12)
+
+
+def build_plan(occurrences, start, minutes, settings, units=1, now=None, past_grace=None):
     """Validate a window against the schedule and slot capacity (not stations).
 
     Raises FlexError with ``max_minutes`` when a shorter session would fit.
     """
     now = now or datetime.now(IST).replace(tzinfo=None)
-    if start < now - PAST_START_GRACE:
+    if start < now - (past_grace or PAST_START_GRACE):
         raise FlexError("Start time is too far in the past. Use the current time.", 400, "start_in_past")
     end = start + timedelta(minutes=minutes)
     if end <= now:
