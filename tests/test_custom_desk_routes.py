@@ -210,3 +210,36 @@ def test_live_slot_capacity_limits_overdue_holds_even_after_midnight(env, monkey
     holds = load_console_holds(1,[1])
     assert free_console_capacity(holds,1,'2030-01-03',time(0),time(0,30)) == 2
     assert free_console_capacity(holds,1,'2030-01-03',time(1),time(1,30)) == 3
+
+
+def test_extension_keeps_own_console_and_names_the_next_booking(env):
+    """Extend on a rate-card cafe: the player's own running booking (and its chain) is not
+    a conflict; another player's later booking caps it with a clear time."""
+    from services.desk_consoles import available, reserve, windows, chain_ids
+    from datetime import date, datetime
+    data=card();data['definition']['console_ids']=[12,14]
+    assert env.client.put('/api/vendor/1/desk-rates',json=data).status_code==200
+    db=env.db
+    db.session.execute(text("ALTER TABLE vendor_1_dashboard ADD COLUMN user_id integer"))
+    db.session.execute(text("""INSERT INTO bookings VALUES(1,'{"assigned_console_ids":[12]}'),(2,'{"assigned_console_ids":[12]}'),(3,'{"assigned_console_ids":[12]}');
+      INSERT INTO vendor_1_dashboard VALUES(1,12,'current','2030-01-01','20:00','21:00',7),
+        (2,12,'current','2030-01-01','21:00','21:30',7),(3,12,'upcoming','2030-01-01','22:15','23:00',8)"""));db.session.commit()
+    # Before the fix: any 'current' row on the console was a conflict, so the extension failed.
+    span=[(datetime(2030,1,1,21,30),datetime(2030,1,1,22,0))]
+    assert [r['id'] for r in available(1,1,data['definition'],span)]==[14]
+    skip=chain_ids(1,2)
+    assert skip==[1,2]  # its chain, never the other player's booking
+    assert reserve(1,1,data['definition'],span,1,[12],exclude_booking_ids=skip)==[12]
+    # A QR/kiosk claim made for the same booking is the player's own session too.
+    db.session.execute(text("ALTER TABLE cafe_play_sessions ADD COLUMN booking_ids json"))
+    db.session.execute(text("""INSERT INTO cafe_play_sessions(console_claim,started_at,ends_at,booking_ids)
+      VALUES(12,'2030-01-01 14:30','2030-01-01 16:30','[2]')"""))
+    assert reserve(1,1,data['definition'],span,1,[12],exclude_booking_ids=skip)==[12]
+    assert [r['id'] for r in available(1,1,data['definition'],span,exclude_booking_ids=[1])]==[14]
+    long=[(datetime(2030,1,1,21,30),datetime(2030,1,1,22,30))]
+    with pytest.raises(ValueError, match='booked by another player from 10:15 PM'):
+        reserve(1,1,data['definition'],long,1,[12],exclude_booking_ids=skip)
+    # Without an extension the old generic message is unchanged.
+    with pytest.raises(ValueError, match='unavailable or incompatible'):
+        reserve(1,1,data['definition'],long,1,[12])
+    db.session.rollback()
