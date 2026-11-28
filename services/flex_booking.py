@@ -179,11 +179,11 @@ def lock_consoles(vendor_id, console_ids):
                        {"v": int(vendor_id), "ids": sorted(int(c) for c in console_ids)}).all()
 
 
-def plan_window(vendor_id, game_id, start, minutes, settings, units=1, now=None):
+def plan_window(vendor_id, game_id, start, minutes, settings, units=1, now=None, past_grace=None):
     now = now or datetime.now(ft.IST).replace(tzinfo=None)
     occurrences = load_occurrences(vendor_id, game_id, start.date() - timedelta(days=1),
                                    (start + timedelta(minutes=max(minutes, ft.MAX_MINUTES))).date() + timedelta(days=1))
-    plan = ft.build_plan(occurrences, start, minutes, settings, units, now)
+    plan = ft.build_plan(occurrences, start, minutes, settings, units, now, past_grace=past_grace)
     return plan, occurrences
 
 
