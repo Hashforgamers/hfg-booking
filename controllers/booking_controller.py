@@ -8845,9 +8845,13 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
     try:
         current_app.logger.info(f"Fetching pending pay at cafe bookings for vendor {vendor_id}")
         force_refresh = str(request.args.get("refresh") or request.args.get("no_cache") or "").strip().lower() in {"1", "true", "yes"}
+        from services.vendor_access import request_permits
+        # Contact details only for signed-in staff of this cafe; the public shape is unchanged.
+        with_contact = request_permits(vendor_id, "booking.manage")
         cache_key = (
             f"pay-at-cafe|v:{int(vendor_id)}|pending"
             f"|q:{request.query_string.decode('utf-8')}"
+            f"{'|staff' if with_contact else ''}"
         )
         if not force_refresh:
             cached = _read_cache_get(cache_key)
@@ -8892,6 +8896,12 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
         stale_skipped = []
         auto_rejected_ids = []
         now_ist = datetime.now(IST)
+        # Additive for the dashboard card: a contact to show when the profile name is a generated handle.
+        user_ids = {int(row.userId) for row in pending_bookings if row and row.userId} if with_contact else set()
+        contacts = {
+            int(c.parent_id): c for c in ContactInfo.query.filter(
+                ContactInfo.parent_type == "user", ContactInfo.parent_id.in_(user_ids)).all()
+        } if user_ids else {}
         for booking in pending_bookings:
             try:
                 if booking.emitted_at:
@@ -9004,9 +9014,20 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
                         "slot_ids": [booking.slotId],
                         "slot_count": 1,
                         "total_amount": round(unit_total, 2),
+                        # Additive fields (dashboard Pay at Cafe card); older readers ignore them.
+                        **({"customer_phone": public_phone(getattr(contacts.get(int(booking.userId or 0)), "phone", None)) or None,
+                            "customer_email": public_email(getattr(contacts.get(int(booking.userId or 0)), "email", None)) or None}
+                           if with_contact else {}),
+                        "assigned_console_ids": [int(c) for c in (details.get("assigned_console_ids") or details.get("desk_console_ids") or []) if str(c).lstrip("-").isdigit() and int(c) > 0],
+                        "start_time_24": booking.start_time.strftime('%H:%M') if booking.start_time else None,
+                        "end_time_24": booking.end_time.strftime('%H:%M') if booking.end_time else None,
                     }
                 else:
                     existing = notifications_by_key[key]
+                    if booking.start_time and (not existing.get("start_time_24") or booking.start_time.strftime('%H:%M') < existing["start_time_24"]):
+                        existing["start_time_24"] = booking.start_time.strftime('%H:%M')
+                    if booking.end_time and (not existing.get("end_time_24") or booking.end_time.strftime('%H:%M') > existing["end_time_24"]):
+                        existing["end_time_24"] = booking.end_time.strftime('%H:%M')
                     existing["booking_ids"].append(booking.bookingId)
                     existing["slot_ids"].append(booking.slotId)
                     existing["slot_count"] = len(existing["booking_ids"])
