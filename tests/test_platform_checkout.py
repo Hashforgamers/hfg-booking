@@ -122,3 +122,33 @@ class LegacyFlutterCheckoutTest(PlatformCheckoutTest):
         response = self.client.post('/capture_payment', json=self.capture, headers=self.auth)
         self.assertEqual(response.status_code, 200)
         claim.assert_called_once_with(1, self.api.payment.fetch.return_value, 'ord')
+
+
+class StaffAddMealsPolicyTest(unittest.TestCase):
+    """Staff adding food to a bill is only blocked when a separate vendor collects for food."""
+
+    def setUp(self):
+        app = Flask(__name__)
+        app.before_request(policy.enforce_cafe_payment_policy)
+        app.add_url_rule('/add_meals_to_booking', 'add_meals_to_booking',
+                         lambda: jsonify(ok=True), methods=['POST'])
+        self.client = app.test_client()
+
+    def post_with_policy(self, row):
+        db = Mock()
+        db.session.execute.return_value.first.return_value = row
+        with patch.object(policy, 'db', db):
+            return self.client.post('/add_meals_to_booking', json={'vendor_id': 7, 'meals': []})
+
+    def test_no_policy_row_allows_food(self):
+        self.assertEqual(self.post_with_policy(None).status_code, 200)
+
+    def test_self_ordering_off_with_cafe_collection_allows_food(self):
+        row = ({'food_ordering': False, 'food_collection': 'cafe'},)
+        self.assertEqual(self.post_with_policy(row).status_code, 200)
+
+    def test_vendor_collection_blocks_food(self):
+        response = self.post_with_policy(({'food_ordering': True, 'food_collection': 'vendor'},))
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json['code'], 'separate_food_checkout')
+        self.assertIn('Food payment collection', response.json['message'])
