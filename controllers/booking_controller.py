@@ -739,10 +739,12 @@ def _resolve_available_game_for_vendor(vendor_id: int, console_type: str = None,
     return db.session.query(AvailableGame).filter_by(vendor_id=vendor_id).first()
 
 
-def calculate_extra_controller_fare(vendor_id: int, available_game_id: int, quantity: int):
+def calculate_extra_controller_fare(vendor_id: int, available_game_id: int, quantity: int, minutes: int = None):
     """
     Calculate controller fare using tiered pricing rules.
     If no rule exists, returns None; paid checkout must reject missing pricing.
+    minutes: session length. Cafes on "per hour" controller charging pay the tiered
+    price per hour (30-minute blocks); unknown length counts as one hour.
     """
     if type(quantity) is not int or not 0 <= quantity <= 64:
         raise ValueError("Controller quantity must be an integer from 0 to 64")
@@ -759,8 +761,10 @@ def calculate_extra_controller_fare(vendor_id: int, available_game_id: int, quan
         return None
 
     from services.pricing_math import controller_total
-    return float(controller_total(rule.base_price,
-        [{'quantity':tier.quantity, 'total_price':tier.total_price} for tier in rule.tiers if tier.is_active], quantity))
+    from services.controller_charge import apply_mode, charge_mode
+    total = controller_total(rule.base_price,
+        [{'quantity':tier.quantity, 'total_price':tier.total_price} for tier in rule.tiers if tier.is_active], quantity)
+    return float(apply_mode(total, charge_mode(db.session, vendor_id, available_game_id), minutes))
 
 
 def _resolve_console_capabilities(console_name: str, vendor_id: int = None) -> dict:
@@ -5284,6 +5288,11 @@ def new_booking(vendor_id, payload=None):
         extra_controller_fare = 0.0
         if not 0 <= extra_controller_qty <= 64:
             return jsonify({"message": "extraControllerQty must be between 0 and 64"}), 400
+        # Session length for "per hour" controller charging (flex window, else the booked slots).
+        if flex_plan:
+            session_minutes = int((flex_plan.end - flex_plan.start).total_seconds() // 60)
+        else:
+            session_minutes = sum(calculate_slot_minutes(s) for s in Slot.query.filter(Slot.id.in_(slot_ids)).all()) or None
 
         controllers_included = False
         selected_desk_card = None
@@ -5301,7 +5310,8 @@ def new_booking(vendor_id, payload=None):
             computed_controller_fare = calculate_extra_controller_fare(
                 vendor_id=vendor_id,
                 available_game_id=available_game.id,
-                quantity=extra_controller_qty
+                quantity=extra_controller_qty,
+                minutes=session_minutes,
             )
 
             if computed_controller_fare is not None:
@@ -5364,7 +5374,8 @@ def new_booking(vendor_id, payload=None):
             computed_controller_fare = calculate_extra_controller_fare(
                 vendor_id=vendor_id,
                 available_game_id=available_game.id,
-                quantity=extra_controller_qty
+                quantity=extra_controller_qty,
+                minutes=session_minutes,
             )
             if computed_controller_fare is not None:
                 extra_controller_fare = computed_controller_fare
