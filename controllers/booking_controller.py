@@ -8881,6 +8881,7 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
             Booking.created_at.label('emitted_at'),  # Direct access since it's not nullable
             Booking.squad_details.label('squad_details'),
             User.name.label('username'),
+            User.game_username.label('game_username'),
             Slot.start_time,
             Slot.end_time,
             AvailableGame.game_name,
@@ -9006,6 +9007,8 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
                         "vendorId": booking.vendorId,
                         "userId": booking.userId,
                         "username": booking.username or "Unknown User",
+                        # Additive: the gamer tag, shown by the dashboard when the profile name is a generated handle.
+                        "game_username": booking.game_username or None,
                         "game": {
                             "vendor_id": booking.vendorId,
                             "single_slot_price": booking.single_slot_price or 0,
