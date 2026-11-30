@@ -8931,8 +8931,13 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
 
                 # Guard: old pending_acceptance rows should not keep reappearing in dashboard notifications.
                 slot_end_time = getattr(booking, "end_time", None) or getattr(slot_obj, "end_time", None)
+                slot_start_time = getattr(booking, "start_time", None) or getattr(slot_obj, "start_time", None)
                 if resolved_date and slot_end_time:
-                    slot_end_dt = datetime.combine(resolved_date, slot_end_time)
+                    # A slot ending at or before its start (e.g. 11 PM - 12 AM) ends on the next day.
+                    if slot_start_time:
+                        _, slot_end_dt = _slot_window_for_date(resolved_date, slot_start_time, slot_end_time)
+                    else:
+                        slot_end_dt = datetime.combine(resolved_date, slot_end_time)
                     if slot_end_dt.tzinfo is None:
                         slot_end_dt_ist = IST.localize(slot_end_dt)
                     else:
