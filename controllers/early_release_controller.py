@@ -3,10 +3,17 @@ from flask import Blueprint, current_app, jsonify, request
 
 from db.extensions import db
 from services import early_release
+from services.cash_shift_guard import ShiftRequired, shift_required_response
 from services.early_release import EarlyReleaseError
 from services.vendor_access import require_vendor_permission
 
 early_release_blueprint = Blueprint("early_release", __name__)
+
+
+@early_release_blueprint.errorhandler(ShiftRequired)
+def _handle_shift(error):
+    db.session.rollback()
+    return shift_required_response(error.message)
 
 
 @early_release_blueprint.errorhandler(EarlyReleaseError)
