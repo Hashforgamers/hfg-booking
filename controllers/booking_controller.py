@@ -1508,8 +1508,8 @@ def _normalize_squad_booking_payload(
         member_phone = str(member.get("phone", "")).strip()
         if not member_name and not member_phone:
             continue
-        if not member_name or not member_phone:
-            raise ValueError("Each squad member must include both name and phone")
+        if not member_name:
+            raise ValueError("Each squad member must include a name")
         normalized_members.append({
             "name": member_name[:120],
             "phone": member_phone[:32],
@@ -5187,9 +5187,9 @@ def new_booking(vendor_id, payload=None):
             member_phone = str(member.get("phone", "")).strip()
             if not member_name and not member_phone:
                 continue
-            if not member_name or not member_phone:
+            if not member_name:
                 return jsonify({
-                    "message": "Each squad member must include both name and phone"
+                    "message": "Each squad member must include a name"
                 }), 400
             normalized_squad_members.append({
                 "name": member_name[:120],
