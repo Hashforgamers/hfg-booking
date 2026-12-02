@@ -300,6 +300,8 @@ def apply(session, vendor_id, booking, mode=None, refund_method=None, console_id
         method = str(refund_method or figures["refund_method"]).strip().lower()
         if method not in REFUND_METHODS:
             raise EarlyReleaseError("Refund method must be cash, upi or card")
+        from services.cash_shift_guard import require_cash_shift
+        require_cash_shift(vendor_id, method)  # cash goes back out of the drawer
     primary = int(figures["booking_ids"][0])
     key = f"early-release:{primary}"
     reason = (f"Unused {figures['unused_minutes']} min of booking #{primary} "

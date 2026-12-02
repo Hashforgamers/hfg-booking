@@ -4703,6 +4703,10 @@ def direct_booking():
         require_method(g.vendor_id, 'pay_at_cafe')
     except ValueError as error:
         return jsonify(message=str(error)), 403
+    from services.cash_shift_guard import cash_shift_block
+    blocked = cash_shift_block(g.vendor_id, payment_method)
+    if blocked:
+        return blocked
 
     payment_status = data.get("payment_status")
     total_amount = data.get("total_amount")
@@ -4920,6 +4924,9 @@ def reject_booking():
             actor_scope='dashboard', apply_cancellation_fee=False)
         return jsonify(result), 200
     except ValueError as error:
+        if getattr(error, "code", None) == "shift_required":  # cash refund with no open shift
+            db.session.rollback()
+            return jsonify(success=False, code="shift_required", error=str(error), message=str(error)), 409
         db.session.rollback()
         return jsonify(message=str(error)), 400
     except Exception:
@@ -5073,6 +5080,10 @@ def new_booking(vendor_id, payload=None):
             payment_type = "pay_at_cafe"
         if desk_mode not in {'cash', 'card', 'upi', 'pay_at_cafe', 'pay_in_cafe', 'pass', 'monthly_credit', 'cafe_wallet'}:
             return jsonify(message='Unsupported desk payment method. Use verified app checkout for wallets or gateway.'), 400
+        from services.cash_shift_guard import cash_shift_block
+        blocked = cash_shift_block(vendor_id, desk_mode)
+        if blocked:
+            return blocked
         from services.payment_methods import require_method
         if desk_mode in {'cash', 'card', 'upi', 'pay_at_cafe', 'pay_in_cafe'}:
             require_method(vendor_id, 'pay_at_cafe')
@@ -6713,6 +6724,9 @@ def cancel_bookings_with_refund(
         wallet_credit_amount = 0.0
 
         if tx and refund_amount > 0 and chosen_repayment != "none":
+            if actor_scope == "dashboard" and chosen_repayment != "credit":
+                from services.cash_shift_guard import require_cash_shift
+                require_cash_shift(tx.vendor_id, tx.mode_of_payment)  # cash handed back from the drawer
             refund_tx = Transaction(
                 booking_id=booking.id,
                 vendor_id=tx.vendor_id,
@@ -6907,6 +6921,9 @@ def cancel_bookings_route():
         )
         return jsonify(result), 200
     except ValueError as e:
+        if getattr(e, "code", None) == "shift_required":  # cash refund with no open shift
+            db.session.rollback()
+            return jsonify(success=False, code="shift_required", error=str(e), message=str(e)), 409
         return jsonify({"success": False, "message": str(e)}), 404
     except Exception as e:
         current_app.logger.exception("Failed to cancel booking")
@@ -7157,6 +7174,9 @@ def mark_bookings_no_show(
                     wallet_credit_total += wallet_credit_amount
                 else:
                     if tx:
+                        if actor_scope == "dashboard":
+                            from services.cash_shift_guard import require_cash_shift
+                            require_cash_shift(tx.vendor_id, tx.mode_of_payment)
                         refund_tx = Transaction(
                             booking_id=booking.id,
                             vendor_id=tx.vendor_id,
@@ -7300,6 +7320,9 @@ def mark_bookings_no_show_route():
             return jsonify({"success": False, "message": "No eligible booking marked as no-show", "details": result}), 400
         return jsonify(result), 200
     except ValueError as e:
+        if getattr(e, "code", None) == "shift_required":  # cash refund with no open shift
+            db.session.rollback()
+            return jsonify(success=False, code="shift_required", error=str(e), message=str(e)), 409
         return jsonify({"success": False, "message": str(e)}), 404
     except Exception as e:
         current_app.logger.exception("Failed to mark booking as no-show")
@@ -7697,6 +7720,10 @@ def extra_booking():
         vendor_id = int(data["vendorId"])
         if vendor_id != int(g.vendor_id):
             return jsonify(message="Booking does not belong to this cafe"), 403
+        from services.cash_shift_guard import cash_shift_block
+        blocked = cash_shift_block(vendor_id, mode_of_payment)
+        if blocked:
+            return blocked
         waive_off_amount = float(data.get("waiveOffAmount", 0.0))
         reference_id = data.get("reference_id")
 
@@ -9882,6 +9909,10 @@ def add_meals_to_booking(booking_id):
                 "message": "mode_of_payment is required when settle_on_release is false"
             }), 400
         mode_for_transaction = "pending" if settle_on_release else requested_mode
+        from services.cash_shift_guard import cash_shift_block
+        blocked = cash_shift_block(vendor_id, mode_for_transaction)
+        if blocked:
+            return blocked
         payment_use_case = (
             "pay_at_cafe"
             if settle_on_release
@@ -10113,6 +10144,10 @@ def settle_pending_booking_transactions(booking_id):
         booking = Booking.query.filter_by(id=booking_id).first()
         if not booking:
             return jsonify({"success": False, "message": "Booking not found"}), 404
+        from services.cash_shift_guard import cash_shift_block
+        blocked = cash_shift_block(booking.game.vendor_id if booking.game else None, mode)
+        if blocked:
+            return blocked
 
         include_types = body.get("booking_types") or ["extra", "additional_meals", "pay_at_cafe"]
         include_types = [str(x).strip().lower() for x in include_types if str(x).strip()]
@@ -10194,9 +10229,16 @@ def settle_pending_booking_transactions(booking_id):
 
         settled_amount = 0.0
         settled_ids = []
+        settled_at = datetime.utcnow()
         for tx in pending_rows:
             line_total = float(tx.total_with_tax or 0) if float(tx.total_with_tax or 0) > 0 else float(tx.amount or 0)
             settled_amount += line_total
+            if payment_use_case != "monthly_credit":
+                # Money is collected now: stamp the row with the collection time so the cash
+                # lands in the shift (and day) that actually took it, not when the charge accrued.
+                tx.booking_date = settled_at.date()
+                tx.booking_time = settled_at.time()
+                tx.created_at = settled_at
             tx.mode_of_payment = mode
             tx.payment_use_case = payment_use_case
             tx.settlement_status = "pending" if payment_use_case == "monthly_credit" else "completed"
@@ -11534,6 +11576,10 @@ def settle_monthly_credit(vendor_id):
         mode = str(body.get("mode_of_payment", "UPI"))
         if mode not in ("UPI","Cash","Bank Transfer"):
             return jsonify(success=False,message="Choose a valid payment method."),400
+        from services.cash_shift_guard import cash_shift_block
+        blocked = cash_shift_block(vendor_id, mode)
+        if blocked:
+            return blocked
         if amount <= 0:
             return jsonify({"success": False, "message": "amount must be > 0"}), 400
 
