@@ -5,7 +5,7 @@ from flask import Blueprint, request, jsonify, current_app, g
 from services.pass_service import PassService
 from services.vendor_access import require_vendor_permission
 from services.security import auth_required_self
-from services.mail_service import send_email
+from services.hash_mail import send_template
 from db.extensions import db
 from models.passModels import UserPass, CafePass, PassRedemptionLog
 from models.user import User
@@ -437,22 +437,13 @@ def send_dashboard_pass_otp():
         db.session.commit()
         vendor = Vendor.query.filter_by(id=int(vendor_id)).first()
         vendor_name = vendor.cafe_name if vendor else f"Vendor #{vendor_id}"
-        subject = "Verify your pass redemption | Hash For Gamers"
-        plain_body = (
-            f"Hello {user.name},\n\n"
-            f"Your OTP for pass redemption at {vendor_name} is {otp_code}.\n"
-            f"This OTP is valid for {_PASS_OTP_TTL_SECONDS // 60} minutes.\n\n"
-            f"If this wasn't you, ignore this message."
-        )
-        html_fragment = f"""
-            <p style="margin:0 0 12px 0;">Hello <strong>{html.escape(str(user.name))}</strong>,</p>
-            <p style="margin:0 0 12px 0;">Use this verification code to redeem your pass at <strong>{html.escape(str(vendor_name))}</strong>:</p>
-            <div style="font-size:30px;letter-spacing:5px;font-weight:700;color:#22c55e;margin:10px 0 14px 0;">{otp_code}</div>
-            <p style="margin:0 0 10px 0;color:#cbd5e1;">Pass UID: <strong>{html.escape(str(pass_uid))}</strong></p>
-            <p style="margin:0;color:#cbd5e1;">This OTP expires in <strong>{_PASS_OTP_TTL_SECONDS // 60} minutes</strong>.</p>
-            <p style="color:#94a3b8;font-size:13px;">Do not share this code. If you did not request it, no action is required.</p>
-        """
-        send_email(subject=subject, recipients=[user.contact_info.email], body=plain_body, html_fragment=html_fragment)
+        send_template("gamer.pass_redeem_otp", [user.contact_info.email], {
+            "gamer_name": user.name or "there",
+            "cafe_name": vendor_name,
+            "otp": otp_code,
+            "pass_uid": pass_uid,
+            "expiry_minutes": _PASS_OTP_TTL_SECONDS // 60,
+        })
 
         push_result = _send_pass_otp_push(
             user_id=int(user_id),
