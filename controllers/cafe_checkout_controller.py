@@ -6,7 +6,7 @@ import secrets
 import uuid
 import jwt
 from flask import Blueprint, current_app, g, jsonify, request
-from flask_mail import Message
+from services.hash_mail import send_template
 from sqlalchemy import text
 from db.extensions import db, mail
 from services.security import auth_required_self
@@ -81,9 +81,7 @@ def request_login():
     db.session.commit()
     if row:
         try:
-            mail.send(Message(subject='Your Hash cafe sign-in code', recipients=[email],
-                sender=current_app.config.get('MAIL_DEFAULT_SENDER'),
-                body=f'Your Hash sign-in code is {code}. It expires in 10 minutes. Do not share this code.'))
+            send_template('gamer.cafe_signin_code', [email], {'code': code, 'expiry_minutes': 10}, raise_errors=True)
         except Exception:
             current_app.logger.exception('Cafe sign-in email delivery failed')
             return jsonify(error='Unable to send a code right now. Try again later.'), 503
