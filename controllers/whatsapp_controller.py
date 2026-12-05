@@ -109,6 +109,8 @@ def queue_whatsapp(vendor_id):
         return jsonify(id=message_id,queued=True,status=current[0],error=current[1]),200
     if db.session.execute(text('SELECT 1 FROM whatsapp_optouts WHERE recipient=:p'),{'p':recipient}).first():
         return jsonify(error='This customer replied STOP, so we can’t message them on WhatsApp.'),409
+    if db.session.execute(text("SELECT 1 FROM whatsapp_undeliverable WHERE recipient=:p AND created_at>now()-interval '30 days'"),{'p':recipient}).first():
+        return jsonify(error='This number could not be reached on WhatsApp recently, so we did not spend a credit on it.'),409
     # Serialize per-cafe limits even when multiple dashboard requests arrive together.
     db.session.execute(text('SELECT id FROM vendors WHERE id=:v FOR UPDATE'),{'v':vendor_id})
     count=db.session.execute(text("SELECT count(*) FROM whatsapp_outbox WHERE vendor_id=:v AND created_at>now()-interval '1 hour'"),{'v':vendor_id}).scalar()
@@ -154,6 +156,12 @@ def whatsapp_webhook():
                     AND status NOT IN ('read','suppressed','failed')
                     AND (status!='delivered' OR :state='read')"""),
                     dict(state=state,pid=item.get('id'),callback=item.get('biz_opaque_callback_data','')))
+                if state=='failed' and any(str(e.get('code')) in ('131026','131021','131051') for e in item.get('errors',[]) if isinstance(e,dict)):
+                    # Not a WhatsApp number (or cannot receive): skip it for 30 days instead of spending credits.
+                    try:dead=phone(item.get('recipient_id'))
+                    except ValueError:dead=None
+                    if dead:db.session.execute(text('''INSERT INTO whatsapp_undeliverable(recipient,reason) VALUES(:p,:r)
+                        ON CONFLICT(recipient) DO UPDATE SET reason=:r,created_at=now()'''),{'p':dead,'r':'Not reachable on WhatsApp'})
                 if state=='failed':
                     failed=db.session.execute(text("SELECT id FROM whatsapp_outbox WHERE provider_id=:p AND status='failed'"),{'p':item.get('id')}).first()
                     if failed:refund_message(failed[0])

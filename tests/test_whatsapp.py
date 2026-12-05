@@ -38,12 +38,13 @@ def wa(monkeypatch):
             return wrapped
         return decorate
     access=types.ModuleType('services.vendor_access');access.require_vendor_permission=permission;monkeypatch.setitem(sys.modules,access.__name__,access)
-    for name in ('services.whatsapp','services.whatsapp_billing','services.whatsapp_automation','services.whatsapp_catalog','controllers.whatsapp_controller','controllers.whatsapp_payments','controllers.whatsapp_preferences','controllers.whatsapp_operations'):
+    for name in ('services.whatsapp','services.whatsapp_billing','services.whatsapp_automation','services.whatsapp_catalog','controllers.whatsapp_controller','controllers.whatsapp_payments','controllers.whatsapp_preferences','controllers.whatsapp_operations','controllers.whatsapp_campaigns'):
         monkeypatch.delitem(sys.modules,name,raising=False)
     module=importlib.import_module('controllers.whatsapp_controller');module.register_whatsapp(app)
     payments=importlib.import_module('controllers.whatsapp_payments');app.register_blueprint(payments.whatsapp_payments,url_prefix='/api')
     prefs=importlib.import_module('controllers.whatsapp_preferences');app.register_blueprint(prefs.whatsapp_preferences,url_prefix='/api')
     operations=importlib.import_module('controllers.whatsapp_operations');app.register_blueprint(operations.operations,url_prefix='/api')
+    campaigns=importlib.import_module('controllers.whatsapp_campaigns');app.register_blueprint(campaigns.whatsapp_campaigns,url_prefix='/api')
     service=importlib.import_module('services.whatsapp');billing=importlib.import_module('services.whatsapp_billing')
     with app.app_context():
         db.session.execute(text(f'CREATE SCHEMA {schema}'));db.session.execute(text('CREATE TABLE vendors(id integer primary key,cafe_name text); INSERT INTO vendors VALUES(1,\'Cafe One\'),(2,\'Cafe Two\')'));db.session.commit()
@@ -368,3 +369,43 @@ def test_admin_catalog_overrides_are_validated(wa):
     assert wa.client.put('/api/admin/whatsapp/config',headers=headers,json={'CATALOG':json.dumps({'confirmation':{'template':'our_confirm','fields':['customer','date and time']}})}).status_code==200
     view=wa.client.get('/api/admin/whatsapp/catalog',headers=headers).json['messages']
     assert next(m for m in view if m['kind']=='confirmation')['template']=='our_confirm'
+
+
+def test_campaign_checks_numbers_before_charging(wa,monkeypatch):
+    sync_all_approved(wa,monkeypatch)
+    sent=[]
+    monkeypatch.setattr(wa.service.requests,'post',lambda url,json=None,**kw:(sent.append(json),SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.c'+str(len(sent))}]}))[1])
+    wa.db.session.execute(text("INSERT INTO whatsapp_optouts(recipient) VALUES('919811111111')"))
+    wa.db.session.execute(text("INSERT INTO whatsapp_undeliverable(recipient,reason) VALUES('919822222222','test')"));wa.db.session.commit()
+    recipients=[{'phone':'98123 45678','name':'Asha Rao'},{'phone':'+91 98123 45678','name':'Asha again'},{'phone':'12345','name':'Bad'},
+                {'phone':'5123456789','name':'Landline'},{'phone':'9999999999','name':'Fake'},{'phone':'9811111111','name':'Stopped'},
+                {'phone':'9822222222','name':'Not on WhatsApp'},{'phone':'9833333333','name':'Vik'}]
+    check=wa.client.post('/api/vendor/1/whatsapp/campaigns/check',json={'recipients':recipients},headers=wa.headers).json
+    assert check['total']==8 and check['will_send']==2
+    assert {s['reason']:s['count'] for s in check['skipped']}=={'invalid':3,'duplicate':1,'opted_out':1,'undeliverable':1}
+    assert balance(wa)==0 and not sent
+    body=dict(idempotency_key=str(uuid.uuid4()),name='Weekend offer',message='Get 20% off this weekend.',recipients=recipients,consent=True)
+    result=wa.client.post('/api/vendor/1/whatsapp/campaigns',json=body,headers=wa.headers)
+    assert result.status_code==402 and 'needs 2 credits' in result.json['error']
+    fund(wa,5)
+    result=wa.client.post('/api/vendor/1/whatsapp/campaigns',json=body,headers=wa.headers)
+    assert result.status_code==202 and result.json['queued']==2 and balance(wa)==3
+    assert sorted(m['to'] for m in sent)==['919812345678','919833333333']
+    assert sent[0]['template']['name']=='hash_cafe_offer' and sent[0]['template']['components'][0]['parameters'][0]['text'] in ('Asha','Vik')
+    # Same click again does not charge twice; a new campaign today skips the same gamers.
+    assert wa.client.post('/api/vendor/1/whatsapp/campaigns',json=body,headers=wa.headers).json['already_sent'] is True
+    again=wa.client.post('/api/vendor/1/whatsapp/campaigns/check',json={'recipients':recipients},headers=wa.headers).json
+    assert again['will_send']==0 and {s['reason']:s['count'] for s in again['skipped']}['recent']==2
+    listed=wa.client.get('/api/vendor/1/whatsapp/campaigns',headers=wa.headers).json
+    assert listed['campaigns'][0]['queued']==2 and listed['campaigns'][0]['sent']==2 and listed['presets']
+    assert wa.client.get('/api/vendor/1/whatsapp/preferences',headers=wa.headers).json['promotions'] is True
+
+
+def test_unreachable_number_is_remembered(wa,monkeypatch):
+    fund(wa)
+    monkeypatch.setattr(wa.service.requests,'post',lambda *a,**kw:SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.dead'}]}))
+    wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
+    webhook(wa,{'statuses':[{'id':'wamid.dead','status':'failed','recipient_id':'919876543210','errors':[{'code':131026}]}]})
+    assert balance(wa)==100
+    result=wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
+    assert result.status_code==409 and balance(wa)==100

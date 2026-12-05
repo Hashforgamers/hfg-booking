@@ -50,6 +50,21 @@ CATALOG = {
         body='Hi {{1}}, {{2}} has something special for you: {{3}} Book your slot here: {{4}} Reply STOP to stop offers.'),
 }
 KINDS = tuple(CATALOG)
+
+# Ready-made campaign texts. They fill the offer message slot of the approved offer template,
+# so new campaign ideas never need another Meta approval. [Brackets] are filled by the cafe.
+CAMPAIGN_PRESETS = [
+    dict(id='weekend', title='Weekend offer', audience='regulars',
+         text='Get [20%] off all gaming slots this weekend. Show this message at the counter.'),
+    dict(id='comeback', title='We miss you', audience='lapsed',
+         text='It’s been a while! Come back this week and get [1 hour free] on your next session.'),
+    dict(id='happy_hours', title='Happy hours', audience='all',
+         text='Happy hours are on: [Mon to Fri, 12 to 4 PM] at [₹49 per hour].'),
+    dict(id='tournament', title='Tournament night', audience='regulars',
+         text='Join our [Valorant] tournament on [Saturday at 8 PM]. Prize pool [₹5,000]. Limited spots.'),
+    dict(id='new_games', title='New games arrived', audience='all',
+         text='New in the cafe: [EA FC 26 and GTA V on PS5]. Be the first to play.'),
+]
 FOOTER = 'Hash for Gamers'
 SAMPLE = {'customer': 'Rahul', 'cafe': 'Your Cafe', 'booking_id': '10234', 'date': 'Sat, 6 Dec', 'time': '7:30 PM',
           'date and time': 'Sat, 6 Dec, 7:30 PM', 'booking_url': WEBSITE_URL + '/book/your-cafe-1',

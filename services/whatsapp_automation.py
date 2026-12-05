@@ -44,6 +44,7 @@ def enqueue(vendor,recipient,template,values,key,note,purpose="updates",expires_
     db.session.execute(text('SELECT id FROM vendors WHERE id=:v FOR UPDATE'),{'v':vendor})
     if db.session.execute(text('SELECT 1 FROM whatsapp_outbox WHERE id=:id'),{'id':mid}).first():return
     if db.session.execute(text('SELECT 1 FROM whatsapp_optouts WHERE recipient=:p'),{'p':recipient}).first():return
+    if db.session.execute(text("SELECT 1 FROM whatsapp_undeliverable WHERE recipient=:p AND created_at>now()-interval '30 days'"),{'p':recipient}).first():return
     if not credit(vendor,-1,'send:'+mid):return
     db.session.execute(text('''INSERT INTO whatsapp_outbox(id,vendor_id,recipient,template,language,parameters,consent_note,actor,purpose,expires_at)
         VALUES(:id,:v,:p,:t,:l,CAST(:params AS jsonb),:note,'automation',:purpose,:expires_at)'''),
