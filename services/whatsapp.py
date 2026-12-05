@@ -12,7 +12,7 @@ from db.extensions import db
 def settings():
     from services.whatsapp_billing import read_config
     values = {key: os.getenv('WHATSAPP_' + key, '') for key in
-            ('ENABLED','PHONE_NUMBER_ID','ACCESS_TOKEN','APP_SECRET','VERIFY_TOKEN','API_VERSION','TEMPLATES','PACK_PRICE_PAISE','PAYMENT_WEBHOOK_SECRET','WABA_ID')}
+            ('ENABLED','PHONE_NUMBER_ID','ACCESS_TOKEN','APP_SECRET','VERIFY_TOKEN','API_VERSION','TEMPLATES','PACK_PRICE_PAISE','PAYMENT_WEBHOOK_SECRET','WABA_ID','CATALOG','BOOKING_CONSENT','DISPLAY_PHONE')}
     values.update(read_config())
     return values
 
@@ -38,9 +38,26 @@ def templates():
 
 def phone(value):
     normalized = re.sub(r'[\s()+-]', '', str(value or ''))
+    if re.fullmatch(r'0?[6-9][0-9]{9}', normalized):
+        # Indian mobile typed without the country code.
+        normalized = '91' + normalized[-10:]
     if not re.fullmatch(r'[1-9][0-9]{7,14}', normalized):
-        raise ValueError('Enter a phone number with country code, for example +919876543210.')
+        raise ValueError('Enter a valid mobile number, for example 98765 43210 or +91 98765 43210.')
     return normalized
+
+
+def booking_consent():
+    """Gamers who book through Hash agree to booking updates in Hash's booking terms."""
+    return (settings().get('BOOKING_CONSENT') or 'true').lower() == 'true'
+
+
+def service_allowed(vendor_id, recipient, actor):
+    """Explicit cafe record wins; otherwise Hash booking terms cover automated booking updates."""
+    row = db.session.execute(text('SELECT service_consent FROM whatsapp_contacts WHERE vendor_id=:v AND recipient=:p'),
+                             {'v': vendor_id, 'p': recipient}).first()
+    if row is not None:
+        return bool(row[0])
+    return actor == 'automation' and booking_consent()
 
 
 def valid_signature(raw, signature):
@@ -71,10 +88,11 @@ def process_one(message_id=None):
     suppressed = not policy.get(row['purpose'], False)
     if row.get('expires_at') and row['expires_at'] <= datetime.now(timezone.utc):
         suppressed = True
-    if row['purpose'] in ('promotions','confirmations','reminders'):
-        column = 'marketing_consent' if row['purpose']=='promotions' else 'service_consent'
-        consent = db.session.execute(text(f'SELECT 1 FROM whatsapp_contacts WHERE vendor_id=:v AND recipient=:p AND {column}=true'), {'v':row['vendor_id'],'p':row['recipient']}).first()
+    if row['purpose'] == 'promotions':
+        consent = db.session.execute(text('SELECT 1 FROM whatsapp_contacts WHERE vendor_id=:v AND recipient=:p AND marketing_consent=true'), {'v':row['vendor_id'],'p':row['recipient']}).first()
         suppressed = suppressed or not consent
+    elif row['purpose'] in ('confirmations','reminders'):
+        suppressed = suppressed or not service_allowed(row['vendor_id'], row['recipient'], row['actor'])
     if opted_out or suppressed:
         db.session.execute(text("UPDATE whatsapp_outbox SET status='suppressed',updated_at=now() WHERE id=:id"),row)
         from services.whatsapp_billing import refund_message

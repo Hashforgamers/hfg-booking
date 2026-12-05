@@ -38,7 +38,7 @@ def wa(monkeypatch):
             return wrapped
         return decorate
     access=types.ModuleType('services.vendor_access');access.require_vendor_permission=permission;monkeypatch.setitem(sys.modules,access.__name__,access)
-    for name in ('services.whatsapp','services.whatsapp_billing','services.whatsapp_automation','controllers.whatsapp_controller','controllers.whatsapp_payments','controllers.whatsapp_preferences','controllers.whatsapp_operations'):
+    for name in ('services.whatsapp','services.whatsapp_billing','services.whatsapp_automation','services.whatsapp_catalog','controllers.whatsapp_controller','controllers.whatsapp_payments','controllers.whatsapp_preferences','controllers.whatsapp_operations'):
         monkeypatch.delitem(sys.modules,name,raising=False)
     module=importlib.import_module('controllers.whatsapp_controller');module.register_whatsapp(app)
     payments=importlib.import_module('controllers.whatsapp_payments');app.register_blueprint(payments.whatsapp_payments,url_prefix='/api')
@@ -47,7 +47,7 @@ def wa(monkeypatch):
     service=importlib.import_module('services.whatsapp');billing=importlib.import_module('services.whatsapp_billing')
     with app.app_context():
         db.session.execute(text(f'CREATE SCHEMA {schema}'));db.session.execute(text('CREATE TABLE vendors(id integer primary key,cafe_name text); INSERT INTO vendors VALUES(1,\'Cafe One\'),(2,\'Cafe Two\')'));db.session.commit()
-        db.session.execute(text((ROOT/'sql/20261116_whatsapp.sql').read_text()));db.session.commit()
+        db.session.execute(text((ROOT/'sql/20261116_whatsapp.sql').read_text()));db.session.execute(text((ROOT/'sql/20261205_whatsapp_managed_templates.sql').read_text()));db.session.commit()
         billing.save_config(dict(ENABLED='true',PHONE_NUMBER_ID='123',API_VERSION='v27.0',ACCESS_TOKEN='secret-token',APP_SECRET='app-secret',VERIFY_TOKEN='verify-secret',PAYMENT_WEBHOOK_SECRET='pay-secret',PACK_PRICE_PAISE='10000',TEMPLATES=json.dumps([{'name':'hfg_update','language':'en','fields':['customer']}])) )
         client=app.test_client();headers={'X-Test-Vendor':'1'}
         client.put('/api/vendor/1/whatsapp/preferences',json={'updates':True},headers=headers)
@@ -88,14 +88,14 @@ def test_no_credit_no_send_and_idempotent_debit(wa):
 
 def test_failure_refunds_once_and_unknown_does_not_retry(wa,monkeypatch):
     fund(wa)
-    wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
-    monkeypatch.setattr(wa.service.requests,'post',lambda *a,**kw:SimpleNamespace(ok=False,status_code=400))
-    assert wa.service.process_one();assert balance(wa)==100
+    monkeypatch.setattr(wa.service.requests,'post',lambda *a,**kw:SimpleNamespace(ok=False,status_code=400,json=lambda:{}))
+    assert wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers).json['status']=='failed'
+    assert balance(wa)==100
     assert not wa.service.process_one()
-    wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
     def timeout(*a,**kw):raise wa.service.requests.Timeout()
     monkeypatch.setattr(wa.service.requests,'post',timeout)
-    assert wa.service.process_one();assert balance(wa)==99
+    assert wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers).json['status']=='unknown'
+    assert balance(wa)==99
     assert not wa.service.process_one()
 
 
@@ -108,9 +108,9 @@ def webhook(wa,value):
 def test_webhook_signature_delivery_order_and_optout(wa,monkeypatch):
     assert wa.client.post('/api/whatsapp/webhook',json={}).status_code==403
     assert wa.client.get('/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=verify-secret&hub.challenge=123').text=='123'
-    fund(wa);body=message();wa.client.post('/api/vendor/1/whatsapp/messages',json=body,headers=wa.headers)
+    fund(wa);body=message()
     monkeypatch.setattr(wa.service.requests,'post',lambda *a,**kw:SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.1'}]}))
-    wa.service.process_one()
+    wa.client.post('/api/vendor/1/whatsapp/messages',json=body,headers=wa.headers)
     for status in ('read','delivered','sent'):
         assert webhook(wa,{'statuses':[{'id':'wamid.1','status':status}]}).status_code==200
     assert wa.db.session.execute(text('SELECT status FROM whatsapp_outbox')).scalar()=='read'
@@ -168,6 +168,7 @@ def test_automation_consent_timing_idempotency_and_booking_link(wa):
     prefs=dict(confirmations=True,reminders=True,confirmation_template='hfg_update:en',reminder_template='hfg_update:en',reminder_minutes=60,booking_link=True,booking_template='hfg_book:en',booking_url='https://hashforgamers.com/cafes/1')
     assert wa.client.put('/api/vendor/1/whatsapp/preferences',json=prefs,headers=wa.headers).status_code==200
     assert wa.client.put('/api/vendor/1/whatsapp/contacts',json=dict(recipient='+919876543210',service_consent=True,marketing_consent=False,consent_note='Service opt-in today'),headers=wa.headers).status_code==200
+    assert wa.client.put('/api/vendor/1/whatsapp/contacts',json=dict(recipient='9876543211',service_consent=False,marketing_consent=False,consent_note='Asked us not to message'),headers=wa.headers).status_code==200
     automate_bookings();automate_bookings()
     assert balance(wa)==98
     assert wa.db.session.execute(text('SELECT count(*) FROM whatsapp_outbox')).scalar()==2
@@ -196,8 +197,11 @@ def test_payment_webhook_replay_and_invalid_signature(wa,monkeypatch):
 
 def test_disabling_rule_refunds_queued_message(wa,monkeypatch):
     fund(wa)
-    wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
+    # Meta rate-limits the first attempt, so the message stays queued for a retry.
+    monkeypatch.setattr(wa.service.requests,'post',lambda *a,**kw:SimpleNamespace(ok=False,status_code=429))
+    assert wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers).json['status']=='queued'
     assert balance(wa)==99
+    wa.db.session.execute(text("UPDATE whatsapp_outbox SET next_attempt=now()"));wa.db.session.commit()
     wa.client.put('/api/vendor/1/whatsapp/preferences',json={'updates':False},headers=wa.headers)
     def must_not_send(*a,**kw):raise AssertionError('Disabled messages must not reach Meta')
     monkeypatch.setattr(wa.service.requests,'post',must_not_send)
@@ -208,9 +212,8 @@ def test_disabling_rule_refunds_queued_message(wa,monkeypatch):
 
 def test_failed_delivery_callback_refunds_only_once(wa,monkeypatch):
     fund(wa)
-    wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
     monkeypatch.setattr(wa.service.requests,'post',lambda *a,**kw:SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.fail'}]}))
-    wa.service.process_one()
+    wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
     assert balance(wa)==99
     for _ in range(2):assert webhook(wa,{'statuses':[{'id':'wamid.fail','status':'failed'}]}).status_code==200
     assert balance(wa)==100
@@ -265,3 +268,103 @@ def test_webhook_evidence_and_old_api_version(wa):
     wa.billing.save_config({'VERIFY_TOKEN':'rotated-token'})
     body=wa.client.get('/api/admin/whatsapp/operations',headers=headers).json
     assert body['webhook_checks'][0]['current'] is False
+
+
+BOOKING_TABLES='''
+    CREATE TABLE available_games(id integer, vendor_id integer);
+    CREATE TABLE users(id integer,name text);
+    CREATE TABLE contact_info(parent_id integer,parent_type text,phone text);
+    CREATE TABLE slots(id integer,start_time time);
+    CREATE TABLE bookings(id integer,game_id integer,user_id integer,slot_id integer,custom_start_time time,status text,created_at timestamptz);
+    CREATE TABLE transactions(id integer,booking_id integer,vendor_id integer,booked_date date);
+    INSERT INTO available_games VALUES(1,1);
+    INSERT INTO slots VALUES(1,((now() AT TIME ZONE 'Asia/Kolkata')+interval '30 minutes')::time);
+'''
+
+
+def add_booking(wa,booking,name,phone_number):
+    wa.db.session.execute(text('''INSERT INTO users VALUES(:b,:n);INSERT INTO contact_info VALUES(:b,'user',:p);
+        INSERT INTO bookings VALUES(:b,1,:b,1,NULL,'confirmed',now()+interval '1 second');
+        INSERT INTO transactions VALUES(:b,:b,1,((now() AT TIME ZONE 'Asia/Kolkata')+interval '30 minutes')::date)'''),dict(b=booking,n=name,p=phone_number))
+    wa.db.session.commit()
+
+
+def sync_all_approved(wa,monkeypatch):
+    """Hash clicks "Create and sync templates": missing ones are submitted, then Meta approves them."""
+    import controllers.whatsapp_operations as operations
+    from services import whatsapp_catalog as catalog
+    wa.billing.save_config({'WABA_ID':'456','TEMPLATES':'[]','DISPLAY_PHONE':'+91 90000 00000'})
+    created=[]
+    monkeypatch.setattr(operations.requests,'get',lambda url,**kw:SimpleNamespace(ok=True,json=lambda:{'data':[]}))
+    def post(url,json=None,**kw):
+        created.append(json);return SimpleNamespace(ok=True,status_code=200,json=lambda:{'id':'1','status':'PENDING'})
+    monkeypatch.setattr(operations.requests,'post',post)
+    headers={'x-admin-key':'admin-test-key'}
+    assert wa.client.post('/api/admin/whatsapp/catalog/sync').status_code==401
+    body=wa.client.post('/api/admin/whatsapp/catalog/sync',headers=headers).json
+    assert {m['status'] for m in body['messages']}=={'PENDING'} and not any(m['ready'] for m in body['messages'])
+    assert sorted(c['name'] for c in created)==sorted(e['template'] for e in catalog.CATALOG.values())
+    assert all('{{' in c['components'][0]['text'] and c['components'][0]['example']['body_text'] for c in created)
+    approved={'data':[{'name':e['template'],'language':'en','status':'APPROVED'} for e in catalog.CATALOG.values()]}
+    monkeypatch.setattr(operations.requests,'get',lambda url,**kw:SimpleNamespace(ok=True,json=lambda:approved))
+    body=wa.client.post('/api/admin/whatsapp/catalog/sync',headers=headers).json
+    assert all(m['ready'] for m in body['messages'])
+
+
+def test_cafe_needs_no_template_setup(wa,monkeypatch):
+    status=wa.client.get('/api/vendor/1/whatsapp',headers=wa.headers).json
+    assert status['catalog'] and not any(c['ready'] for c in status['catalog'])
+    assert status['preferences']['confirmations'] and status['preferences']['reminders'] and status['preferences']['booking_link']
+    assert status['booking_url']=='https://www.hashforgamers.com/book/cafe-one-1' and status['booking_code']=='BOOK 1'
+    sync_all_approved(wa,monkeypatch)
+    status=wa.client.get('/api/vendor/1/whatsapp',headers=wa.headers).json
+    assert all(c['ready'] for c in status['catalog']) and status['sender_phone']=='919000000000'
+    assert 'Cafe One' in next(c['preview'] for c in status['catalog'] if c['kind']=='confirmation')
+    # Saving echoes read-only fields back without errors and never asks for templates.
+    assert wa.client.put('/api/vendor/1/whatsapp/preferences',json={**status['preferences'],'catalog':[],'reminder_minutes':30},headers=wa.headers).status_code==200
+    fund(wa)
+    sent=[]
+    monkeypatch.setattr(wa.service.requests,'post',lambda url,json=None,**kw:(sent.append(json),SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.s'+str(len(sent))}]}))[1])
+    body=dict(idempotency_key=str(uuid.uuid4()),kind='update',recipient='98765 43210',customer_name='Alex Kumar',
+              message='Your PC is ready.\nSee you!',consent=True,consent_note='Customer asked at the desk')
+    result=wa.client.post('/api/vendor/1/whatsapp/messages',json=body,headers=wa.headers)
+    assert result.status_code==202 and result.json['status']=='sent'
+    assert sent[-1]['to']=='919876543210' and sent[-1]['template']['name']=='hash_cafe_update'
+    assert [p['text'] for p in sent[-1]['template']['components'][0]['parameters']]==['Alex','Cafe One','Your PC is ready. See you!']
+    # Offers are off by default; turning them on and ticking consent in the form is enough.
+    offer=dict(body,idempotency_key=str(uuid.uuid4()),kind='promotion',message='20% off this weekend')
+    assert wa.client.post('/api/vendor/1/whatsapp/messages',json=offer,headers=wa.headers).status_code==409
+    wa.client.put('/api/vendor/1/whatsapp/preferences',json={'promotions':True},headers=wa.headers)
+    assert wa.client.post('/api/vendor/1/whatsapp/messages',json=offer,headers=wa.headers).status_code==202
+    assert sent[-1]['template']['components'][0]['parameters'][3]['text']=='https://www.hashforgamers.com/book/cafe-one-1'
+    assert balance(wa)==98
+
+
+def test_booking_updates_start_with_first_pack_and_respect_revocation(wa,monkeypatch):
+    from services.whatsapp_automation import automate_bookings
+    wa.db.session.execute(text('DELETE FROM whatsapp_cafe_settings'));wa.db.session.commit()
+    sync_all_approved(wa,monkeypatch)
+    wa.db.session.execute(text(BOOKING_TABLES));wa.db.session.commit()
+    fund(wa)
+    automate_bookings()  # first run only starts the cafe on the defaults
+    assert wa.db.session.execute(text('SELECT count(*) FROM whatsapp_cafe_settings WHERE vendor_id=1')).scalar()==1
+    add_booking(wa,1,'Alex Kumar','9876543210');add_booking(wa,2,'Sam','9876543211')
+    wa.client.put('/api/vendor/1/whatsapp/contacts',json=dict(recipient='9876543211',service_consent=False,marketing_consent=False,consent_note='Asked us not to message'),headers=wa.headers)
+    automate_bookings();automate_bookings()
+    rows=wa.db.session.execute(text("SELECT recipient,template,parameters FROM whatsapp_outbox ORDER BY template")).all()
+    assert [(r[0],r[1]) for r in rows]==[('919876543210','hash_booking_confirmed'),('919876543210','hash_booking_reminder')]
+    confirmation=rows[0][2]
+    assert confirmation[0]=='Alex' and confirmation[1]=='Cafe One' and confirmation[3].endswith(('AM','PM')) and confirmation[4]=='1'
+    assert balance(wa)==98
+    msg={'id':'inbound-9','from':'919876543299','text':{'body':'book #1'}}
+    assert webhook(wa,{'messages':[msg]}).status_code==200
+    link=wa.db.session.execute(text("SELECT parameters FROM whatsapp_outbox WHERE purpose='booking_link'")).scalar()
+    assert link==['Cafe One','https://www.hashforgamers.com/book/cafe-one-1']
+
+
+def test_admin_catalog_overrides_are_validated(wa):
+    headers={'x-admin-key':'admin-test-key'}
+    assert wa.client.put('/api/admin/whatsapp/config',headers=headers,json={'CATALOG':json.dumps({'confirmation':{'fields':['password']}})}).status_code==400
+    assert wa.client.put('/api/admin/whatsapp/config',headers=headers,json={'CATALOG':json.dumps({'confirmation':{'template':'our_confirm','fields':['customer','date and time']}})}).status_code==200
+    view=wa.client.get('/api/admin/whatsapp/catalog',headers=headers).json['messages']
+    assert next(m for m in view if m['kind']=='confirmation')['template']=='our_confirm'

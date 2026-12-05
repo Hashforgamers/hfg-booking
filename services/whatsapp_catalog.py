@@ -1,0 +1,197 @@
+"""Hash-managed WhatsApp message catalog.
+
+Cafes never pick or configure Meta templates. Every message a cafe can send maps to one
+template that Hash owns, submits to Meta once from the super-admin, and keeps approved.
+Hash can point a message at a different approved template with the CATALOG config key:
+{"confirmation": {"template": "my_name", "language": "en", "fields": ["customer", ...]}}.
+"""
+import json
+import re
+import unicodedata
+from datetime import date, datetime, time
+from sqlalchemy import text
+from db.extensions import db
+
+WEBSITE_URL = 'https://www.hashforgamers.com'
+
+# Values the platform can fill in. "message" is the cafe's own text for updates and offers.
+FIELD_TOKENS = {'customer', 'cafe', 'booking_id', 'date', 'time', 'date and time', 'booking_url', 'message'}
+
+CATALOG = {
+    'confirmation': dict(
+        purpose='confirmations', title='Booking confirmations', category='UTILITY',
+        description='Sent as soon as a gamer’s booking is confirmed.',
+        template='hash_booking_confirmed', language='en',
+        fields=['customer', 'cafe', 'date', 'time', 'booking_id'],
+        body='Hi {{1}}, your booking at {{2}} is confirmed for {{3}} at {{4}}. Booking ID: {{5}}. See you soon!'),
+    'reminder': dict(
+        purpose='reminders', title='Session reminders', category='UTILITY',
+        description='A friendly nudge before the session starts, so fewer gamers miss their slot.',
+        template='hash_booking_reminder', language='en',
+        fields=['customer', 'cafe', 'time', 'booking_id'],
+        body='Hi {{1}}, a quick reminder that your gaming session at {{2}} starts at {{3}} (booking {{4}}). Please arrive a few minutes early.'),
+    'booking_link': dict(
+        purpose='booking_link', title='Instant booking-link replies', category='UTILITY',
+        description='When a gamer messages BOOK with your code, they get your booking page right away.',
+        template='hash_booking_link', language='en',
+        fields=['cafe', 'booking_url'],
+        body='Thanks for messaging {{1}}! Pick your slot and pay online here: {{2}} We look forward to seeing you.'),
+    'update': dict(
+        purpose='updates', title='Customer updates', category='UTILITY',
+        description='Send a gamer a one-off note, like a delay, a change or a thank-you.',
+        template='hash_cafe_update', language='en',
+        fields=['customer', 'cafe', 'message'],
+        body='Hi {{1}}, an update from {{2}}: {{3}} Thank you!'),
+    'promotion': dict(
+        purpose='promotions', title='Offers and promotions', category='MARKETING',
+        description='Share offers with gamers who agreed to hear about them.',
+        template='hash_cafe_offer', language='en',
+        fields=['customer', 'cafe', 'message', 'booking_url'],
+        body='Hi {{1}}, {{2}} has something special for you: {{3}} Book your slot here: {{4}} Reply STOP to stop offers.'),
+}
+KINDS = tuple(CATALOG)
+FOOTER = 'Hash for Gamers'
+SAMPLE = {'customer': 'Rahul', 'cafe': 'Your Cafe', 'booking_id': '10234', 'date': 'Sat, 6 Dec', 'time': '7:30 PM',
+          'date and time': 'Sat, 6 Dec, 7:30 PM', 'booking_url': WEBSITE_URL + '/book/your-cafe-1',
+          'message': 'Tonight’s tournament starts at 8 PM.'}
+
+
+def _settings():
+    from services.whatsapp import settings
+    return settings()
+
+
+def overrides(raw=None):
+    """Validated CATALOG overrides from Hash config. Invalid entries are ignored at read time."""
+    raw = _settings().get('CATALOG', '') if raw is None else raw
+    try:
+        data = json.loads(raw or '{}')
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    clean = {}
+    for kind, row in data.items():
+        try:
+            clean[kind] = validate_override(kind, row)
+        except ValueError:
+            continue
+    return clean
+
+
+def validate_override(kind, row):
+    if kind not in CATALOG or not isinstance(row, dict) or set(row) - {'template', 'language', 'fields'}:
+        raise ValueError(f'Unknown message type or setting: {kind}')
+    out = {}
+    if 'template' in row:
+        if not re.fullmatch(r'[a-z0-9_]{1,512}', str(row['template'])):
+            raise ValueError('Template names use lowercase letters, digits and underscores.')
+        out['template'] = row['template']
+    if 'language' in row:
+        if not re.fullmatch(r'[A-Za-z_]{2,15}', str(row['language'])):
+            raise ValueError('Use a Meta language code such as en or en_US.')
+        out['language'] = row['language']
+    if 'fields' in row:
+        fields = row['fields']
+        if not isinstance(fields, list) or len(fields) > 10 or any(not isinstance(f, str) or f.lower() not in FIELD_TOKENS for f in fields):
+            raise ValueError('Fields must come from: ' + ', '.join(sorted(FIELD_TOKENS)) + '.')
+        out['fields'] = [f.lower() for f in fields]
+    return out
+
+
+def entry(kind):
+    base = dict(CATALOG[kind], kind=kind)
+    base.update(overrides().get(kind, {}))
+    return base
+
+
+def statuses():
+    rows = db.session.execute(text('SELECT kind,template,language,status,detail,checked_at FROM whatsapp_template_status')).mappings().all()
+    return {r['kind']: dict(r) for r in rows}
+
+
+def ready(kind, status_rows=None, legacy=None):
+    """A message type can send when the shared sender is live and its template is approved."""
+    from services.whatsapp import configured, templates
+    if not configured():
+        return False
+    item = entry(kind)
+    status_rows = statuses() if status_rows is None else status_rows
+    row = status_rows.get(kind)
+    if row and row['status'] == 'APPROVED' and (row['template'], row['language']) == (item['template'], item['language']):
+        return True
+    # A template Hash already listed in the legacy allowlist is treated as approved.
+    legacy = templates() if legacy is None else legacy
+    return any(t['name'] == item['template'] and t['language'] == item['language'] for t in legacy)
+
+
+def render(kind, values):
+    body = entry(kind)['body'] if kind in CATALOG and not overrides().get(kind, {}).get('template') else None
+    if body is None:
+        return ' · '.join(str(v) for v in values)
+    for i, value in enumerate(values, start=1):
+        body = body.replace('{{%d}}' % i, str(value))
+    return body
+
+
+def preview(kind, cafe=None, url=None, message=None):
+    item = entry(kind)
+    tokens = dict(SAMPLE)
+    if cafe:
+        tokens['cafe'] = cafe
+    if url:
+        tokens['booking_url'] = url
+    if message:
+        tokens['message'] = message
+    return render(kind, [tokens.get(f, '') for f in item['fields']])
+
+
+def clean_text(value, limit=300):
+    """Meta rejects parameters with new lines, tabs or more than four spaces in a row."""
+    value = re.sub(r'\s+', ' ', str(value or '')).strip()
+    if len(value) > limit:
+        raise ValueError(f'Keep the message under {limit} characters.')
+    return value
+
+
+def slugify(value):
+    value = unicodedata.normalize('NFKD', str(value or ''))
+    value = ''.join(c for c in value if not unicodedata.combining(c)).lower().replace('&', ' and ')
+    value = re.sub(r'[^a-z0-9]+', '-', value).strip('-')[:70].rstrip('-')
+    return value
+
+
+def booking_url(vendor_id, cafe_name=None, custom=None):
+    """The cafe's public Hash booking page. The website resolves /book/<slug>-<id> by the id."""
+    if custom:
+        return custom
+    import os
+    base = (os.getenv('HFG_WEBSITE_URL') or WEBSITE_URL).rstrip('/')
+    slug = slugify(cafe_name)
+    return f"{base}/book/{slug + '-' if slug else ''}{vendor_id}"
+
+
+def format_date(value):
+    if isinstance(value, datetime):
+        value = value.date()
+    if isinstance(value, date):
+        return value.strftime('%a, ') + str(value.day) + value.strftime(' %b')
+    return str(value)
+
+
+def format_time(value):
+    if isinstance(value, datetime):
+        value = value.time()
+    if isinstance(value, time):
+        hour = value.hour % 12 or 12
+        return f"{hour}:{value.minute:02d} {'AM' if value.hour < 12 else 'PM'}"
+    return str(value)
+
+
+def meta_component(kind):
+    """Template definition Hash submits to Meta, with sample values for review."""
+    item = CATALOG[kind]
+    samples = [SAMPLE[f] for f in item['fields']]
+    return dict(name=item['template'], language=item['language'], category=item['category'],
+                components=[dict(type='BODY', text=item['body'], example={'body_text': [samples]}),
+                            dict(type='FOOTER', text=FOOTER)])
