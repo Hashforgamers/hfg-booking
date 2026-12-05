@@ -6,7 +6,7 @@ from sqlalchemy import text
 from db.extensions import db
 
 SECRET_FIELDS={'ACCESS_TOKEN','APP_SECRET','VERIFY_TOKEN','PAYMENT_WEBHOOK_SECRET'}
-CONFIG_FIELDS=SECRET_FIELDS|{'ENABLED','PHONE_NUMBER_ID','API_VERSION','TEMPLATES','PACK_PRICE_PAISE','WABA_ID'}
+CONFIG_FIELDS=SECRET_FIELDS|{'ENABLED','PHONE_NUMBER_ID','API_VERSION','TEMPLATES','PACK_PRICE_PAISE','WABA_ID','CATALOG','BOOKING_CONSENT','DISPLAY_PHONE'}
 
 
 def _config_cipher():
@@ -49,10 +49,18 @@ def save_config(values):
     for row in rows:
         if not isinstance(row,dict) or not re.fullmatch(r'[a-z0-9_]+',str(row.get('name',''))) or not re.fullmatch(r'[A-Za-z_]+',str(row.get('language',''))) or not isinstance(row.get('fields'),list) or len(row['fields'])>20 or any(not isinstance(f,str) or not f.strip() or len(f)>100 for f in row['fields']):raise ValueError('Invalid template name, language or field labels.')
     if merged.get('ENABLED','false').lower() not in ('true','false'):raise ValueError('Choose enabled or disabled.')
+    if merged.get('BOOKING_CONSENT','true').lower() not in ('true','false'):raise ValueError('Choose whether Hash booking terms cover booking updates.')
+    if merged.get('DISPLAY_PHONE') and not re.fullmatch(r'\+?[1-9][0-9]{7,14}',merged['DISPLAY_PHONE'].replace(' ','')):raise ValueError('Enter the WhatsApp number with country code, for example +91 98765 43210.')
+    from services.whatsapp_catalog import validate_override
+    try:catalog=json.loads(merged.get('CATALOG') or '{}')
+    except ValueError:raise ValueError('Message catalog overrides must be valid JSON.')
+    if not isinstance(catalog,dict):raise ValueError('Message catalog overrides must be an object.')
+    for kind,row in catalog.items():validate_override(kind,row)
     warning=None
-    if merged.get('ENABLED','false').lower()=='true' and (not rows or not all(merged.get(k) for k in ('ACCESS_TOKEN','APP_SECRET','VERIFY_TOKEN','PHONE_NUMBER_ID','API_VERSION'))):
+    # Templates are managed by Hash's catalog, so only the sender credentials gate sending.
+    if merged.get('ENABLED','false').lower()=='true' and not all(merged.get(k) for k in ('ACCESS_TOKEN','APP_SECRET','VERIFY_TOKEN','PHONE_NUMBER_ID','API_VERSION')):
         merged['ENABLED']='false'
-        warning='Settings saved. Sending remains disabled until sender credentials and at least one approved template are configured.'
+        warning='Settings saved. Sending stays off until the sender credentials are complete.'
     encrypted=cipher.encrypt(json.dumps(merged).encode()).decode()
     db.session.execute(text("INSERT INTO whatsapp_config(id,values_encrypted) VALUES(1,:v) ON CONFLICT(id) DO UPDATE SET values_encrypted=:v,updated_at=now()"),{'v':encrypted})
     db.session.commit()
@@ -85,6 +93,8 @@ def grant_purchase(client,order_id,payment_id,vendor_id=None):
     if payment.get('status')!='captured' or payment.get('order_id')!=order_id or payment.get('currency')!='INR' or payment.get('amount')!=purchase['amount_paise']:
         raise ValueError('Payment is not captured or does not match this pack.')
     credit(purchase['vendor_id'],100,'purchase:'+str(purchase['id']))
+    # First pack switches on the default booking updates for this cafe.
+    db.session.execute(text('''INSERT INTO whatsapp_cafe_settings(vendor_id) VALUES(:v) ON CONFLICT(vendor_id) DO NOTHING'''),{'v':purchase['vendor_id']})
     db.session.execute(text("UPDATE whatsapp_purchases SET status='paid',payment_id=:p,paid_at=now() WHERE id=:id"),{'p':payment_id,'id':purchase['id']})
     db.session.commit()
     return True

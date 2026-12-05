@@ -1,16 +1,24 @@
-"""Opt-in café automations sharing HFG's sender and prepaid outbox."""
+"""Cafe automations on HFG's shared sender and prepaid outbox.
+
+Cafes only switch messages on or off. Templates come from the Hash-managed catalog
+(services.whatsapp_catalog); a template a cafe picked under the old settings keeps working.
+"""
 import uuid
 import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from db.extensions import db
-from services.whatsapp import templates, phone, configured
+from services.whatsapp import templates, phone, configured, service_allowed
 from services.whatsapp_billing import credit
+from services import whatsapp_catalog as catalog
 
-DEFAULTS={'confirmations':False,'reminders':False,'updates':False,'promotions':False,'booking_link':False,
+# Booking updates are on by default: every cafe gets confirmations, reminders and booking-link
+# replies as soon as it has message credits, without any setup.
+DEFAULTS={'confirmations':True,'reminders':True,'updates':True,'promotions':False,'booking_link':True,
           'reminder_minutes':60,'confirmation_template':'','reminder_template':'','booking_template':'','booking_url':''}
 TOKENS={'customer','cafe','booking_id','date','time','date and time','booking_url'}
+KIND_FOR={'confirmation':'confirmation','reminder':'reminder','booking':'booking_link'}
 
 
 def preferences(vendor):
@@ -18,11 +26,25 @@ def preferences(vendor):
     return {**DEFAULTS,**(row[0] if row else {})}
 
 
+def ensure_settings(vendor):
+    """Start a cafe on the defaults. enabled_since keeps older bookings from being confirmed."""
+    db.session.execute(text('''INSERT INTO whatsapp_cafe_settings(vendor_id,preferences) VALUES(:v,CAST(:p AS jsonb))
+        ON CONFLICT(vendor_id) DO NOTHING'''),{'v':vendor,'p':json.dumps(DEFAULTS)})
+
+
+def cafe_booking_url(vendor,prefs=None,cafe_name=None):
+    prefs=prefs or preferences(vendor)
+    if cafe_name is None:
+        cafe_name=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor}).scalar()
+    return catalog.booking_url(vendor,cafe_name,prefs.get('booking_url'))
+
+
 def enqueue(vendor,recipient,template,values,key,note,purpose="updates",expires_at=None):
     mid=str(uuid.uuid5(uuid.NAMESPACE_URL,'hfg-whatsapp:'+key))
     db.session.execute(text('SELECT id FROM vendors WHERE id=:v FOR UPDATE'),{'v':vendor})
     if db.session.execute(text('SELECT 1 FROM whatsapp_outbox WHERE id=:id'),{'id':mid}).first():return
     if db.session.execute(text('SELECT 1 FROM whatsapp_optouts WHERE recipient=:p'),{'p':recipient}).first():return
+    if db.session.execute(text("SELECT 1 FROM whatsapp_undeliverable WHERE recipient=:p AND created_at>now()-interval '30 days'"),{'p':recipient}).first():return
     if not credit(vendor,-1,'send:'+mid):return
     db.session.execute(text('''INSERT INTO whatsapp_outbox(id,vendor_id,recipient,template,language,parameters,consent_note,actor,purpose,expires_at)
         VALUES(:id,:v,:p,:t,:l,CAST(:params AS jsonb),:note,'automation',:purpose,:expires_at)'''),
@@ -33,12 +55,33 @@ def selected_template(key):
     return next((t for t in templates() if t['name']+':'+t['language']==key),None)
 
 
+def template_for(kind,prefs,status_rows=None,legacy=None):
+    """The cafe's legacy choice if it still exists, otherwise Hash's catalog template once approved."""
+    legacy=templates() if legacy is None else legacy
+    chosen=prefs.get(kind+'_template') or ''
+    if chosen:
+        t=next((t for t in legacy if t['name']+':'+t['language']==chosen),None)
+        if t:return t
+    catalog_kind=KIND_FOR[kind]
+    if not catalog.ready(catalog_kind,status_rows,legacy):return None
+    item=catalog.entry(catalog_kind)
+    return {'name':item['template'],'language':item['language'],'fields':item['fields']}
+
+
 def automate_bookings():
     if not configured():return
-    policies=db.session.execute(text('SELECT vendor_id,enabled_since FROM whatsapp_cafe_settings')).mappings().all()
+    # Cafes with settings, plus any cafe holding credits: they bought messages, so updates are on.
+    policies=db.session.execute(text('''SELECT v.vendor_id,s.enabled_since FROM (
+            SELECT vendor_id FROM whatsapp_cafe_settings UNION SELECT vendor_id FROM whatsapp_wallet WHERE credits>0) v
+        LEFT JOIN whatsapp_cafe_settings s ON s.vendor_id=v.vendor_id''')).mappings().all()
+    status_rows=catalog.statuses();legacy=templates()
     now=datetime.now(ZoneInfo('Asia/Kolkata')).replace(tzinfo=None)
     for policy in policies:
-        vendor=policy['vendor_id'];prefs=preferences(vendor)
+        vendor=policy['vendor_id']
+        if policy['enabled_since'] is None:
+            ensure_settings(vendor);db.session.commit()
+            continue
+        prefs=preferences(vendor)
         if not (prefs['confirmations'] or prefs['reminders']):continue
         # Persisted confirmed bookings only; pending payments never trigger confirmations.
         rows=db.session.execute(text('''SELECT DISTINCT ON (b.id) b.id,b.created_at,u.name,ci.phone,v.cafe_name,
@@ -51,41 +94,43 @@ def automate_bookings():
               AND t.booked_date BETWEEN (now() AT TIME ZONE 'Asia/Kolkata')::date AND (now() AT TIME ZONE 'Asia/Kolkata')::date+3
             ORDER BY b.id,t.id DESC LIMIT 1000'''),{'v':vendor}).mappings().all()
         for row in rows:
-            try:
-                recipient=phone(row['phone'])
-                if len(recipient)==10:recipient='91'+recipient
+            try:recipient=phone(row['phone'])
             except ValueError:continue
+            if not row['start_time'] or not service_allowed(vendor,recipient,'automation'):continue
             contact=db.session.execute(text('SELECT consent_note FROM whatsapp_contacts WHERE vendor_id=:v AND recipient=:p AND service_consent=true'),{'v':vendor,'p':recipient}).first()
-            if not contact or not row['start_time']:continue
+            note=contact[0] if contact else 'Booked through Hash; booking updates are covered by the Hash booking terms.'
             start=datetime.combine(row['booked_date'],row['start_time'])
-            tokens={'customer':row['name'],'cafe':row['cafe_name'],'booking_id':str(row['id']),
-                'date':str(row['booked_date']),'time':str(row['start_time']),
-                'date and time':str(start),'booking_url':prefs['booking_url']}
+            first_name=(row['name'] or '').strip().split(' ')[0] or 'there'
+            day=catalog.format_date(row['booked_date']);clock=catalog.format_time(row['start_time'])
+            tokens={'customer':first_name,'cafe':row['cafe_name'],'booking_id':str(row['id']),
+                'date':day,'time':clock,'date and time':f'{day}, {clock}',
+                'booking_url':cafe_booking_url(vendor,prefs,row['cafe_name'])}
             for kind in ('confirmation','reminder'):
                 if kind=='confirmation' and not (prefs['confirmations'] and row['created_at']>=policy['enabled_since'] and start>now):continue
                 if kind=='reminder' and not (prefs['reminders'] and 0<(start-now).total_seconds()<=prefs['reminder_minutes']*60):continue
-                template=selected_template(prefs[kind+'_template'])
+                template=template_for(kind,prefs,status_rows,legacy)
                 if not template:continue
                 values=[str(tokens.get(field.lower(),'')) for field in template['fields']]
                 if any(not v for v in values):continue
-                enqueue(vendor,recipient,template,values,f'{kind}:{vendor}:{row["id"]}',contact[0],purpose='confirmations' if kind=='confirmation' else 'reminders',expires_at=start.replace(tzinfo=ZoneInfo('Asia/Kolkata')))
+                enqueue(vendor,recipient,template,values,f'{kind}:{vendor}:{row["id"]}',note,purpose='confirmations' if kind=='confirmation' else 'reminders',expires_at=start.replace(tzinfo=ZoneInfo('Asia/Kolkata')))
                 db.session.commit()
 
 
 def booking_enquiry(item):
     """Explicit cafe keyword avoids guessing recipients across the shared HFG number."""
     import re
-    match=re.fullmatch(r'BOOK\s+(\d+)',str(item.get('text',{}).get('body','')).strip(),re.I)
+    match=re.fullmatch(r'BOOK\s*#?\s*(\d+)',str(item.get('text',{}).get('body','')).strip(),re.I)
     if not match:return
-    vendor=int(match.group(1));prefs=preferences(vendor)
+    vendor=int(match.group(1))
+    cafe=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor}).scalar()
+    if not cafe:return
+    prefs=preferences(vendor)
     if not prefs['booking_link']:return
-    template=selected_template(prefs['booking_template'])
+    template=template_for('booking',prefs)
     if not template:return
     recipient=phone(item.get('from'))
     if db.session.execute(text("SELECT 1 FROM whatsapp_outbox WHERE vendor_id=:v AND recipient=:p AND purpose='booking_link' AND created_at>now()-interval '1 hour'"),{'v':vendor,'p':recipient}).first():return
-    cafe=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor}).scalar()
-    if not cafe:return
-    tokens={'booking_url':prefs['booking_url'],'cafe':cafe}
+    tokens={'booking_url':cafe_booking_url(vendor,prefs,cafe),'cafe':cafe}
     values=[tokens.get(field.lower(),'') for field in template['fields']]
     if any(not v for v in values):return
     enqueue(vendor,recipient,template,values,'inbound:'+str(item.get('id')),'Customer requested a booking link with BOOK keyword.',purpose='booking_link')
