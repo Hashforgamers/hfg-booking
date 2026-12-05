@@ -114,7 +114,13 @@ def validate_connections():
                 if mismatched:raise ValueError('Template parameter mismatch: '+', '.join(mismatched)+'. Set the configured fields to match the Meta BODY placeholders in order.')
                 return f'All {len(saved_templates)} configured templates are approved in Meta.'
             check('Template approval',approved_templates)
-        else:results.append(dict(name='Template approval',status='missing',detail='No templates are configured. Add at least one Meta-approved template before sending.'))
+        else:
+            def catalog_templates():
+                rows=sync_catalog(c,create=False)
+                waiting=[r['template'] for r in rows if r['status']!='APPROVED']
+                if waiting:raise ValueError('Hash message templates not approved yet: '+', '.join(waiting)+'. Use "Create and sync templates".')
+                return f'All {len(rows)} Hash message templates are approved in Meta.'
+            check('Template approval',catalog_templates)
     else:results.append(dict(name='Meta account and templates',status='missing',detail='Save the WhatsApp Business Account ID (WABA ID).'))
     key=current_app.config.get('RAZORPAY_KEY_ID');secret=current_app.config.get('RAZORPAY_KEY_SECRET')
     if key and secret:
@@ -176,3 +182,86 @@ def meta_report():
             balance_note='Current billing balance is not provided by this report. Open Meta Billing for the authoritative balance and invoices.')
     except (ValueError,KeyError,TypeError,InvalidOperation,requests.RequestException):
         return jsonify(error='Meta report unavailable. Check account ID, analytics permissions and API version. No zero-cost estimate has been substituted.'),502
+
+
+def meta_templates(c):
+    found={};cursor=None
+    for _ in range(10):
+        params={'fields':'name,language,status,category,rejected_reason','limit':100}
+        if cursor:params['after']=cursor
+        page=meta_get(c,c['WABA_ID']+'/message_templates',params)
+        for row in page.get('data',[]):found[(row['name'],row['language'])]=row
+        if not page.get('paging',{}).get('next'):break
+        cursor=page['paging']['cursors']['after']
+    return found
+
+
+def meta_create(c,definition):
+    response=requests.post(f"https://graph.facebook.com/{c['API_VERSION']}/{c['WABA_ID']}/message_templates",
+        headers={'Authorization':'Bearer '+c['ACCESS_TOKEN']},json=definition,timeout=20)
+    try:body=response.json()
+    except ValueError:body={}
+    if not response.ok:
+        message=str((body.get('error') or {}).get('error_user_msg') or (body.get('error') or {}).get('message') or f'HTTP {response.status_code}')
+        for secret in (c.get('ACCESS_TOKEN'),c.get('APP_SECRET')):
+            if secret:message=message.replace(secret,'[redacted]')
+        raise ValueError(message[:300])
+    return body
+
+
+def sync_catalog(c,create=True):
+    """Reads each Hash template's Meta status and submits any that are missing."""
+    from services import whatsapp_catalog as catalog
+    found=meta_templates(c);overridden=catalog.overrides();rows=[]
+    for kind in catalog.KINDS:
+        item=catalog.entry(kind);key=(item['template'],item['language'])
+        status,detail='MISSING','Not in Meta yet.'
+        if key in found:
+            status=str(found[key].get('status') or 'UNKNOWN').upper()
+            detail=found[key].get('rejected_reason') if status=='REJECTED' else found[key].get('category')
+        elif create and not overridden.get(kind,{}).get('template'):
+            try:
+                body=meta_create(c,catalog.meta_component(kind))
+                status=str(body.get('status') or 'PENDING').upper();detail='Submitted to Meta for review.'
+            except ValueError as error:
+                status,detail='ERROR',str(error)
+            except requests.RequestException:
+                status,detail='ERROR','Could not reach Meta.'
+        db.session.execute(text("""INSERT INTO whatsapp_template_status(kind,template,language,status,detail,checked_at)
+            VALUES(:k,:t,:l,:s,:d,now()) ON CONFLICT(kind) DO UPDATE SET template=:t,language=:l,status=:s,detail=:d,checked_at=now()"""),
+            dict(k=kind,t=item['template'],l=item['language'],s=status,d=str(detail or '')[:500]))
+        rows.append(dict(kind=kind,template=item['template'],language=item['language'],status=status,detail=detail))
+    db.session.commit()
+    return rows
+
+
+def catalog_view():
+    from services import whatsapp_catalog as catalog
+    status_rows=catalog.statuses();overridden=catalog.overrides()
+    out=[]
+    for kind in catalog.KINDS:
+        item=catalog.entry(kind);row=status_rows.get(kind) or {}
+        out.append(dict(kind=kind,title=item['title'],purpose=item['purpose'],category=item['category'],template=item['template'],
+            language=item['language'],fields=item['fields'],body=catalog.CATALOG[kind]['body'] if not overridden.get(kind,{}).get('template') else None,
+            preview=catalog.preview(kind),overridden=kind in overridden,ready=catalog.ready(kind,status_rows),
+            status=row.get('status') or 'NOT_CHECKED',detail=row.get('detail'),
+            checked_at=row['checked_at'].isoformat() if row.get('checked_at') else None))
+    return out
+
+
+@operations.get('/admin/whatsapp/catalog')
+@admin
+def catalog_status():
+    return jsonify(messages=catalog_view())
+
+
+@operations.post('/admin/whatsapp/catalog/sync')
+@admin
+def catalog_sync():
+    c=settings()
+    if not all(c.get(k) for k in ('WABA_ID','ACCESS_TOKEN','API_VERSION')):
+        return jsonify(error='Save the WABA ID, access token and API version first.'),400
+    try:sync_catalog(c,create=request.args.get('create','true')!='false')
+    except ValueError as error:return jsonify(error=str(error)),502
+    except (KeyError,requests.RequestException):return jsonify(error='Could not reach Meta. Check the access token permissions and try again.'),502
+    return jsonify(messages=catalog_view())
