@@ -111,6 +111,15 @@ class BookingService:
             "limit": int(safe_limit),
         }).mappings().all()
 
+        from services import booking_delay_view
+        try:
+            timing = booking_delay_view.load(rows)
+        except Exception:
+            # The exact window is extra info: never fail the booking list over it.
+            db.session.rollback()
+            current_app.logger.exception("Booking window/delay lookup failed")
+            timing = {}
+
         payload = []
         for row in rows:
             item = {
@@ -143,6 +152,9 @@ class BookingService:
                         "end_time": str(row["end_time"]) if row["end_time"] else None,
                     }
                 }
+
+            # Exact play window + staff delay (additive; slot.time is unchanged).
+            item.update(timing.get(item["booking_id"]) or booking_delay_view.empty())
 
             if str(item["booking_mode"]).lower() == "private":
                 item["custom_start_time"] = str(row["custom_start_time"]) if row["custom_start_time"] else None
