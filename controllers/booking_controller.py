@@ -739,6 +739,36 @@ def _resolve_available_game_for_vendor(vendor_id: int, console_type: str = None,
     return db.session.query(AvailableGame).filter_by(vendor_id=vendor_id).first()
 
 
+def _desk_rate_line_prices(vendor_id, available_game, lines, booked_date):
+    """Rate-card checkout prices {key: rupees} for solo app lines [(key, slot)], or {}.
+
+    Only when DESK_RATE_CHECKOUT_VENDORS turns it on for this cafe (off by
+    default) and the lines are one back-to-back run on this device whose
+    standard desk rate card gives a different total than the slot sum, e.g.
+    6 x ₹50 slots on a 1h ₹100 / 2h ₹180 / 3h ₹270 card = ₹270, split ₹45 a
+    slot. Same rule as GET /api/bookings/rate-quote. {} keeps today's prices.
+    """
+    from services.desk_rate_quote import checkout_enabled, quoted_line_prices
+    if not lines or available_game is None or not checkout_enabled(vendor_id):
+        return {}
+    try:
+        from controllers.desk_rate_quote_controller import _load_cards
+        cards = _load_cards(vendor_id, available_game.id)
+        if not cards:
+            return {}
+        slot_prices = [
+            get_effective_price_for_schedule(vendor_id, available_game, booked_date, slot) for _, slot in lines
+        ]
+        prices = quoted_line_prices(lines, slot_prices, cards)
+    except Exception:
+        current_app.logger.exception(
+            "Desk rate checkout pricing failed vendor_id=%s game_id=%s; using slot prices",
+            vendor_id, getattr(available_game, "id", None),
+        )
+        return {}
+    return {key: float(price) for key, price in prices.items()}
+
+
 def calculate_extra_controller_fare(vendor_id: int, available_game_id: int, quantity: int, minutes: int = None):
     """
     Calculate controller fare using tiered pricing rules.
@@ -3146,6 +3176,14 @@ def create_booking():
                     slot_map = {int(s.id): s for s in slot_rows}
                     booking_details = []
                     total_estimated = 0.0
+                    email_desk_rates = {}
+                    if not any((item.get("squad_details") or {}).get("enabled") for item in booking_mappings
+                               if isinstance(item.get("squad_details"), dict)):
+                        email_desk_rates = _desk_rate_line_prices(
+                            int(vendor_id), available_game,
+                            [(int(item.get("booking_id")), slot_map.get(int(item.get("slot_id")))) for item in booking_mappings],
+                            book_date_obj,
+                        )
                     for line_index, item in enumerate(booking_mappings):
                         slot_id_val = int(item.get("slot_id"))
                         slot_obj = slot_map.get(slot_id_val)
@@ -3158,6 +3196,8 @@ def create_booking():
                             slot_obj=slot_obj,
                             include_controller=line_index == 0,
                         )
+                        if int(item.get("booking_id")) in email_desk_rates and line_pricing.get("pricing_mode") == "solo_only":
+                            line_pricing = dict(line_pricing, final_amount=email_desk_rates[int(item.get("booking_id"))])
                         line_amount = float(calculate_gst_breakdown(
                             int(vendor_id), float(line_pricing.get("final_amount") or 0.0))["total_with_tax"])
                         total_estimated += line_amount
@@ -4029,6 +4069,32 @@ def confirm_booking():
         active_pass_cache = {}
         voucher_cache = {}
 
+        # Desk rate card checkout (off unless DESK_RATE_CHECKOUT_VENDORS names this cafe):
+        # solo bookings without a pass pay the rate-card total for their run of slots.
+        desk_rate_price_by_booking = {}
+        if not (use_pass or use_hour_pass or squad_enabled) and len(game_ids) == 1:
+            desk_rate_price_by_booking = _desk_rate_line_prices(
+                first_game.vendor_id, first_game,
+                [(booking.id, booking.slot) for booking in booking_objects], book_date,
+            )
+        if desk_rate_price_by_booking and razorpay_payment is not None:
+            # Older app versions still pay the sum of slot prices: if the captured
+            # amount is exactly that old total (and not the new one), charge it.
+            checkout_voucher = (
+                Voucher.query.filter_by(code=voucher_code, user_id=int(g.auth_user_id), is_active=True).first()
+                if voucher_code else None
+            )
+
+            voucher_percent = checkout_voucher.discount_percentage if checkout_voucher else None
+            slot_sum_prices = [
+                float(get_effective_price_for_schedule(first_game.vendor_id, b.game, book_date, b.slot) or 0.0)
+                for b in booking_objects
+            ]
+            quoted_prices = [desk_rate_price_by_booking[b.id] for b in booking_objects]
+            if not _gateway_pays_desk_rate(razorpay_payment.get("amount"), quoted_prices, slot_sum_prices,
+                                           extras_total_per_booking, voucher_percent, extra_controller_fare_total):
+                desk_rate_price_by_booking = {}
+
         for booking_id in booking_ids:
             booking = booking_map.get(booking_id)
             if not booking or booking.status == 'confirmed':
@@ -4045,8 +4111,11 @@ def confirm_booking():
             uses_multi_slot_units = bool(
                 squad_enabled and _requires_multi_console_units(available_game.game_name or "", vendor_id=available_game.vendor_id)
             )
-            slot_unit_price = float(get_effective_price_for_schedule(
-                vendor.id, available_game, book_date, slot_obj) or 0.0)
+            if booking.id in desk_rate_price_by_booking:
+                slot_unit_price = desk_rate_price_by_booking[booking.id]
+            else:
+                slot_unit_price = float(get_effective_price_for_schedule(
+                    vendor.id, available_game, book_date, slot_obj) or 0.0)
 
 
             captain_phone = user.contact_info.phone if user and user.contact_info else ""
@@ -4221,6 +4290,7 @@ def confirm_booking():
                 slot_id=booking.slot_id,
                 book_date=book_date,
                 unit_price=slot_unit_price,
+                pricing_source="rate_card" if booking.id in desk_rate_price_by_booking else "slot_price",
                 discount_amount=discount_amount,
                 extras_total=extras_total_per_booking,
                 amount_payable=amount_payable,
@@ -4587,6 +4657,29 @@ def gateway_amount_matches(captured_paise, expected_paise):
     except (TypeError, ValueError):
         return False
     return expected_paise - 1 <= captured <= expected_paise
+
+
+def checkout_expected_paise(unit_prices, extras_per_line, voucher_percent=None, controller_fare=0.0):
+    """What confirm_booking expects the gateway to have captured for solo lines
+    (no pass): each slot price + its share of food, less the voucher on that line."""
+    total = 0.0
+    for unit in unit_prices:
+        line = float(unit or 0.0) + float(extras_per_line or 0.0)
+        if voucher_percent and line > 0:
+            line -= voucher_discount_amount(line, voucher_percent)
+        total += line
+    total += float(controller_fare or 0.0)
+    return int((Decimal(str(total)) * Decimal("100")).quantize(Decimal("1")))
+
+
+def _gateway_pays_desk_rate(captured_paise, quoted_prices, slot_sum_prices, extras_per_line,
+                            voucher_percent=None, controller_fare=0.0):
+    """True to charge the rate-card prices. False only when the captured amount is
+    exactly the old sum of slot prices and not the rate-card total (an app version
+    from before the change); any other amount is judged against the rate card."""
+    quoted = checkout_expected_paise(quoted_prices, extras_per_line, voucher_percent, controller_fare)
+    old = checkout_expected_paise(slot_sum_prices, extras_per_line, voucher_percent, controller_fare)
+    return gateway_amount_matches(captured_paise, quoted) or not gateway_amount_matches(captured_paise, old)
 
 
 @booking_blueprint.route('/redeem-voucher', methods=['POST'])
@@ -8941,6 +9034,27 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
             int(c.parent_id): c for c in ContactInfo.query.filter(
                 ContactInfo.parent_type == "user", ContactInfo.parent_id.in_(user_ids)).all()
         } if user_ids else {}
+        # Same rate-card price the accept will charge (off unless DESK_RATE_CHECKOUT_VENDORS names this cafe).
+        desk_rate_price_by_booking = {}
+        pending_groups = {}
+        for row in pending_bookings:
+            row_details = _parse_json_details(row.squad_details)
+            group_key = str(row_details.get("batch_id")) if row_details.get("batch_id") else f"booking:{row.bookingId}"
+            pending_groups.setdefault(group_key, []).append((row, row_details))
+        for group in pending_groups.values():
+            first_row, first_details = group[0]
+            group_game = game_map.get(int(first_row.game_id)) if first_row.game_id else None
+            if (group_game is None or len({row.game_id for row, _ in group}) != 1
+                    or any(row_details.get("enabled") for _, row_details in group)):
+                continue
+            group_date = _coerce_date_value(first_details.get("booked_date") or first_details.get("book_date"))
+            if not group_date:
+                continue
+            desk_rate_price_by_booking.update(_desk_rate_line_prices(
+                vendor_id, group_game,
+                [(row.bookingId, slot_map.get(int(row.slotId)) if row.slotId else None) for row, _ in group],
+                group_date,
+            ))
         for booking in pending_bookings:
             try:
                 if booking.emitted_at:
@@ -9009,6 +9123,8 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
                         slot_obj=slot_obj,
                         include_controller=key not in notifications_by_key,
                     )
+                    if booking.bookingId in desk_rate_price_by_booking and pricing.get("pricing_mode") == "solo_only":
+                        pricing = dict(pricing, final_amount=desk_rate_price_by_booking[booking.bookingId])
                     unit_total = float(calculate_gst_breakdown(
                         vendor_id, float(pricing.get("final_amount") or 0.0))["total_with_tax"])
                 else:
@@ -9318,6 +9434,15 @@ def accept_pay_at_cafe_booking():
         accepted_booking_ids = []
         event_payloads = []
         controller_charged = False
+        desk_rate_price_by_booking = {}
+        if (len({row.game_id for row in bookings_to_accept}) == 1
+                and not any(_parse_json_details(row.squad_details).get("enabled") for row in bookings_to_accept)):
+            accept_slots = {s.id: s for s in Slot.query.filter(Slot.id.in_([row.slot_id for row in bookings_to_accept])).all()}
+            desk_rate_price_by_booking = _desk_rate_line_prices(
+                vendor_id, available_game,
+                [(row.id, accept_slots.get(row.slot_id)) for row in bookings_to_accept],
+                resolve_booking_booked_date(bookings_to_accept[0]),
+            )
         for booking_row in bookings_to_accept:
             available_game = AvailableGame.query.filter_by(id=booking_row.game_id).first()
             if not available_game or available_game.vendor_id != vendor_id:
@@ -9349,6 +9474,9 @@ def accept_pay_at_cafe_booking():
             )
             if float(pricing.get("controller_amount") or 0.0) > 0:
                 controller_charged = True
+            if booking_row.id in desk_rate_price_by_booking and pricing.get("pricing_mode") == "solo_only":
+                pricing = dict(pricing, base_amount=desk_rate_price_by_booking[booking_row.id],
+                               final_amount=desk_rate_price_by_booking[booking_row.id])
             base_amount = float(pricing.get("base_amount") or 0.0)
             discount_amount = float(pricing.get("discounted_amount") or 0.0)
             final_amount = float(pricing.get("final_amount") or 0.0)
