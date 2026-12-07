@@ -130,3 +130,55 @@ def price_session(cards, run, slot_prices, players=1):
         card, total = best
         parts, source = split_total(total, durations), "rate_card"
     return dict(minutes=minutes, total=total, slot_price_total=slot_total, parts=parts, source=source, card=card)
+
+
+def checkout_enabled(vendor_id, setting=None):
+    """Whether checkout charges the rate-card quote for this cafe.
+
+    Setting DESK_RATE_CHECKOUT_VENDORS (Flask config, else environment):
+    empty/unset = off everywhere (default), "*" = every cafe, or a comma list
+    of vendor ids, e.g. "12,40" to try it with a few cafes first.
+    """
+    if setting is None:
+        import os
+        try:
+            from flask import current_app
+            setting = current_app.config.get("DESK_RATE_CHECKOUT_VENDORS")
+        except RuntimeError:
+            setting = None
+        if setting is None:
+            setting = os.environ.get("DESK_RATE_CHECKOUT_VENDORS", "")
+    value = str(setting or "").strip()
+    if not value or vendor_id is None:
+        return False
+    if value == "*":
+        return True
+    try:
+        return int(vendor_id) in {int(part) for part in value.split(",") if part.strip()}
+    except (TypeError, ValueError):
+        return False
+
+
+def quoted_line_prices(lines, slot_prices, cards, players=1):
+    """{key: price} for checkout lines [(key, slot)] when the rate card changes the total, else {}.
+
+    {} (keep today's slot prices) when the lines are not one back-to-back run of
+    distinct slots, no standard card prices the session, or the card total equals
+    the slot sum. slot_prices: today's price per line, same order as lines.
+    """
+    if not lines or not cards:
+        return {}
+    by_slot = {}
+    for (key, slot), price in zip(lines, slot_prices):
+        if slot is None or slot.id in by_slot:
+            return {}
+        by_slot[slot.id] = (key, price)
+    try:
+        run = order_slots([slot for _, slot in lines], [slot.id for _, slot in lines])
+    except ValueError:
+        return {}
+    result = price_session(cards, run, [by_slot[slot.id][1] for slot in run], players)
+    if result["source"] != "rate_card" or result["total"] == result["slot_price_total"]:
+        return {}
+    return {by_slot[slot.id][0]: part for slot, part in zip(run, result["parts"])}
+
