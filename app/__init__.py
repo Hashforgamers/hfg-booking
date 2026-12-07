@@ -113,6 +113,8 @@ def create_app():
     app.register_blueprint(booking_extend_blueprint, url_prefix='/api')
     from controllers.booking_move_controller import booking_move_blueprint
     app.register_blueprint(booking_move_blueprint, url_prefix='/api')
+    from controllers.desk_rate_quote_controller import desk_rate_quote
+    app.register_blueprint(desk_rate_quote, url_prefix='/api')
     from services.cafe_payment_policy import enforce_cafe_payment_policy
     app.before_request(enforce_cafe_payment_policy)
 
