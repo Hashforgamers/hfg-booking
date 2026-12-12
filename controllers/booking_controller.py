@@ -8231,6 +8231,19 @@ def get_user_details(vendor_id):
                 return jsonify({"success": False, "message": "name is required"}), 400
             if not phone and whatsapp:
                 phone = whatsapp
+            # Same checks as the dashboard form: a real name, an Indian mobile, a valid email.
+            import re
+            from services.credit_workflow import indian_mobile, person_name
+            try:
+                name = person_name(name)
+                phone = indian_mobile(phone) if phone else ""
+                whatsapp = indian_mobile(whatsapp) if whatsapp else ""
+                if email and (len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[A-Za-z]{2,}", email)):
+                    raise ValueError("Enter a valid email address.")
+                if len(address) > 500:
+                    raise ValueError("Address must be at most 500 characters.")
+            except ValueError as err:
+                return jsonify({"success": False, "message": str(err)}), 400
 
             # Deduplicate by phone/email before creating a new user.
             existing_contact = None

@@ -15,6 +15,16 @@ def test_limits_and_sensitive_field_validation():
     for changes in [dict(credit_limit=100),dict(billing_cycle_day=29),dict(grace_days=-1),dict(is_active='yes'),dict(email='invalid'),dict(id_proof_number='x'*101),dict(phone_number='letters')]:
         with pytest.raises(ValueError):module.validate_account({**valid,**changes},159)
 
+def test_contact_fields_must_be_real():
+    valid=dict(credit_limit=500,billing_cycle_day=1,grace_days=0,is_active=True)
+    body={**valid,'phone_number':'+91 98123 45678','whatsapp_number':'098123 45678','customer_name':'  Aarav   Mehta ','email':' A@B.IN '}
+    module.validate_account(body,0)
+    assert (body['phone_number'],body['whatsapp_number'],body['customer_name'],body['email'])==('9812345678','9812345678','Aarav Mehta','a@b.in')
+    for changes in [dict(phone_number='98547586558998555'),dict(phone_number='9999999999'),dict(whatsapp_number='12345'),
+                    dict(customer_name='12345'),dict(customer_name='aaaaaaaa'),dict(pincode='0123'),dict(id_proof_number='x!'),
+                    dict(credit_limit=1000001)]:
+        with pytest.raises(ValueError):module.validate_account({**valid,**changes},0)
+
 def test_due_is_distinct_from_total_outstanding():
     entries=[SimpleNamespace(entry_type='charge',amount=100,due_date=date(2030,1,1)),SimpleNamespace(entry_type='charge',amount=80,due_date=date(2030,2,1)),SimpleNamespace(entry_type='payment',amount=30,due_date=None)]
     assert module.amount_due(entries,150,date(2030,1,15))==70
