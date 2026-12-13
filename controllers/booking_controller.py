@@ -11567,8 +11567,10 @@ def monthly_credit_accounts(vendor_id):
     sensitive = permits(g.vendor_claims,vendor_id,("staff.manage",))
     try:
         if request.method == 'GET':
+            from services.kid_session_credit import kid_due_by_user
             rows = MonthlyCreditAccount.query.filter_by(vendor_id=vendor_id).all()
             ledger = MonthlyCreditLedger.query.filter(MonthlyCreditLedger.account_id.in_([r.id for r in rows])).all() if rows else []
+            kid_due = kid_due_by_user(vendor_id) if rows else {}
             return jsonify({
                 "success": True,
                 "accounts": [
@@ -11579,6 +11581,9 @@ def monthly_credit_accounts(vendor_id):
                         "credit_limit": float(r.credit_limit or 0),
                         "outstanding_amount": float(r.outstanding_amount or 0),
                         "amount_due": amount_due([e for e in ledger if e.account_id==r.id],r.outstanding_amount,datetime.now(ZoneInfo("Asia/Kolkata")).date()),
+                        # Part of the balance owed for kid PC sessions (collected per session).
+                        "kid_session_due": kid_due.get(r.user_id, 0),
+                        "over_limit": float(r.outstanding_amount or 0) > float(r.credit_limit or 0) + 0.004,
                         "billing_cycle_day": r.billing_cycle_day,
                         "grace_days": r.grace_days,
                         "is_active": r.is_active,
@@ -11665,8 +11670,11 @@ def monthly_credit_statement(vendor_id, user_id):
             )
             tx_map = {t.id: t for t in tx_rows}
 
+        from services.kid_session_credit import open_kid_sessions
         return jsonify({
             "success": True,
+            # Open kid PC-session dues: collect each through its session so the floor clears too.
+            "kid_sessions": open_kid_sessions(vendor_id, user_id),
             "account": {
                 "credit_limit": float(account.credit_limit or 0),
                 "outstanding_amount": float(account.outstanding_amount or 0),
@@ -11730,6 +11738,11 @@ def settle_monthly_credit(vendor_id):
 
         if amount > float(account.outstanding_amount or 0):
             return jsonify(success=False,message="Payment exceeds the current outstanding balance. Refresh the account."),400
+        from services.kid_session_credit import kid_due_by_user, settlement_cap
+        kid_due = kid_due_by_user(vendor_id).get(user_id, 0)
+        if kid_due and amount > settlement_cap(account.outstanding_amount, kid_due):
+            return jsonify(success=False,code="kid_session_due",kid_session_due=kid_due,
+                           message=f"₹{kid_due:.2f} of this balance is for kid PC sessions. Collect those from the session lines below so the PC tab clears too."),400
         user = User.query.filter_by(id=user_id).first()
         actor = resolve_transaction_actor(request)
 
