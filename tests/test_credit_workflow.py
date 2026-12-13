@@ -66,3 +66,33 @@ def test_adjustment_rejects_unsafe_balances_and_missing_reason(change,reason,con
         response,status=fn(1)
         assert status==400
         scope['db'].session.add.assert_not_called()
+
+
+# Kid PC-session dues (posted by hfg-dashboard) are collected per session, never by month-end settle.
+_kid_spec=importlib.util.spec_from_file_location('kid_session_credit_cap',Path(__file__).resolve().parents[1]/'services/kid_session_credit.py')
+
+def _kid_module(monkeypatch):
+    import sys,types
+    db_mod=types.ModuleType('db');db_mod.__path__=[];ext=types.ModuleType('db.extensions');ext.db=SimpleNamespace(session=Mock())
+    monkeypatch.setitem(sys.modules,'db',db_mod);monkeypatch.setitem(sys.modules,'db.extensions',ext)
+    mod=importlib.util.module_from_spec(_kid_spec);_kid_spec.loader.exec_module(mod);return mod,ext.db
+
+def test_settlement_cap_excludes_kid_session_dues(monkeypatch):
+    mod,_=_kid_module(monkeypatch)
+    assert mod.settlement_cap(500,120.5)==379.5
+    assert mod.settlement_cap(100,150)==0
+    assert mod.settlement_cap(None,0)==0
+
+def test_open_kid_sessions_sums_open_amounts_and_survives_missing_table(monkeypatch):
+    mod,db=_kid_module(monkeypatch)
+    from contextlib import nullcontext
+    db.session.begin_nested.return_value=nullcontext()
+    rows=[dict(user_id=7,session_id='s1',station='PC 05',console_id=5,started_at=None,ended_at=None,charged_paise=6000,settled_paise=1000,reversed_paise=0,over_limit=True,created_at=None),
+          dict(user_id=7,session_id='s2',station='PC 06',console_id=6,started_at=None,ended_at=None,charged_paise=2000,settled_paise=0,reversed_paise=2000,over_limit=False,created_at=None),
+          dict(user_id=8,session_id='s3',station='PC 01',console_id=1,started_at=None,ended_at=None,charged_paise=1550,settled_paise=0,reversed_paise=0,over_limit=False,created_at=None)]
+    db.session.execute.return_value.mappings.return_value.all.return_value=rows
+    items=mod.open_kid_sessions(1)
+    assert [(i['session_id'],i['open_amount']) for i in items]==[('s1',50.0),('s3',15.5)]
+    assert mod.kid_due_by_user(1)=={7:50.0,8:15.5}
+    db.session.execute.side_effect=Exception('relation "kid_session_credit_links" does not exist')
+    assert mod.open_kid_sessions(1)==[] and mod.kid_due_by_user(1)=={}
