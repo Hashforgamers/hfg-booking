@@ -71,3 +71,16 @@ def test_whatsapp_enqueue_skips_demo_cafes():
 def test_cafe_dashboard_without_token_still_sees_demo_slots(client):
     headers = {"X-Client-Source": "dashboard"}
     assert client.get("/api/getSlots/vendor/41/game/1/20261219", headers=headers).status_code == 200
+
+
+def test_demo_token_reads_desk_rates_like_an_owner():
+    from services.vendor_access import permits
+    demo = {"sub": {"id": 41, "type": "vendor"}, "demo": True, "scope": "demo_read"}
+    assert permits(demo, 41, ["booking.manage"])
+    assert not permits(demo, 7, ["booking.manage"])
+    assert not permits({"sub": {"id": 41, "type": "vendor"}, "scope": "cafe_gamer"}, 41, ["booking.manage"])
+
+
+def test_demo_token_for_a_non_demo_cafe_is_refused():
+    from services.vendor_access import permits
+    assert not permits({"sub": {"id": 7, "type": "vendor"}, "demo": True, "scope": "demo_read"}, 7, ["booking.manage"])
