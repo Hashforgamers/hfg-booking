@@ -32,7 +32,7 @@ import time
 from typing import Iterable, Optional
 
 import jwt
-from flask import jsonify, request
+from flask import has_request_context, jsonify, request
 
 DEMO_MESSAGE = "Demo mode: changes are not saved"
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -244,6 +244,89 @@ def demo_rate_limit_response(claims: dict):
     return None
 
 
+# ---- private data a demo visitor must never see -----------------------------
+# Demo cafes are real rows (Vortex still has the real Instagram connected), so
+# demo-token reads of private integrations and owner details are hidden here.
+
+# Reads answered as if the cafe had nothing set up: (path regex, status, body).
+DEMO_PRIVATE_READS = (
+    (re.compile(r"/bank-details/?$"), 404, {"success": False, "message": "No bank details found"}),
+    (re.compile(r"/bank-details/history/?$"), 200, {"success": True, "history": []}),
+    (re.compile(r"/documents/\d+/file/?$"), 404, {"success": False, "message": "Document not found"}),
+    (re.compile(r"/invoice/?$"), 404, {"success": False, "message": "Invoice not found"}),
+    (re.compile(r"/tax-profile/?$"), 200, {"success": True, "taxProfile": None, "tax_profile": None}),
+)
+
+# JSON keys whose string values are masked in every demo-token response.
+_PRIVATE_KEYS = frozenset({
+    "email", "owneremail", "contactemail", "phone", "phonenumber", "mobile", "mobilenumber", "contactphone",
+    "contactnumber", "ownerphone", "whatsappnumber", "accountnumber", "fullaccountnumber", "accountno",
+    "ifsc", "ifsccode", "upi", "upiid", "fullupiid", "vpa", "pan", "pannumber", "panno", "gst", "gstin",
+    "gstnumber", "gstno", "accountholdername", "accountholder", "razorpaycustomerid", "razorpaysubscriptionid",
+    "mandateid", "tokenid", "accesstoken", "refreshtoken", "password", "secret",
+})
+_PRIVATE_SUFFIXES = ("email", "phone", "phonenumber", "mobile", "accountnumber", "upiid")
+# Links to uploaded KYC documents are dropped (None), not masked.
+_DROPPED_KEYS = frozenset({"documenturl", "fileurl", "signedurl", "documentfileurl"})
+MASK = "••••••"
+
+
+def demo_hides_private() -> bool:
+    """True while serving a demo-token request: private integrations read as empty."""
+    return has_request_context() and is_demo_claims(bearer_claims())
+
+
+def _private_key(key) -> bool:
+    norm = re.sub(r"[^a-z0-9]", "", str(key).lower())
+    return norm in _PRIVATE_KEYS or norm.endswith(_PRIVATE_SUFFIXES)
+
+
+def _mask_item(key, value):
+    norm = re.sub(r"[^a-z0-9]", "", str(key).lower())
+    if norm in _DROPPED_KEYS and isinstance(value, str):
+        return None
+    if _private_key(key) and isinstance(value, str) and value:
+        return MASK
+    return mask_private(value)
+
+
+def mask_private(value):
+    if isinstance(value, dict):
+        return {k: _mask_item(k, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [mask_private(v) for v in value]
+    return value
+
+
+def demo_private_read_response():
+    if request.method not in ("GET", "HEAD"):
+        return None
+    for pattern, status, body in DEMO_PRIVATE_READS:
+        if pattern.search(request.path or ""):
+            response = jsonify(dict(body, demo=True))
+            response.status_code = status
+            response.headers["Cache-Control"] = "no-store"
+            return response
+    return None
+
+
+def mask_demo_response(response):
+    """after_request: mask owner contact, bank, tax and token fields for demo tokens."""
+    try:
+        if response.direct_passthrough or not response.is_json or not is_demo_claims(bearer_claims()):
+            return response
+        data = response.get_json(silent=True)
+        if data is None:
+            return response
+        masked = mask_private(data)
+        if masked != data:
+            import json as _json
+            response.set_data(_json.dumps(masked))
+    except Exception:
+        pass
+    return response
+
+
 def check_demo_request(allow_write_paths: Iterable[str] = ()):
     """Return a 403/429 response for a request the demo token may not make, else None."""
     claims = bearer_claims()
@@ -258,6 +341,9 @@ def check_demo_request(allow_write_paths: Iterable[str] = ()):
         targets = request_vendor_ids()
         if targets and not targets <= demo_vendor_ids():
             return demo_block_response("Demo sessions can only open the demo cafes.")
+        private = demo_private_read_response()
+        if private is not None:
+            return private
         if request.method in READ_METHODS:
             return None
         if request.method == "POST" and READ_ONLY_POST_RE.search(path):
@@ -284,6 +370,7 @@ def install_demo_guard(app, allow_write_paths: Iterable[str] = ()):
         return check_demo_request(allowed)
 
     app.before_request_funcs.setdefault(None, []).insert(0, _demo_guard)
+    app.after_request(mask_demo_response)
     return _demo_guard
 
 
