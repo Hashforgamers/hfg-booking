@@ -23,8 +23,12 @@ as they did before.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
+import threading
+import time
 from typing import Iterable, Optional
 
 import jwt
@@ -157,11 +161,97 @@ def demo_block_response(message: str = DEMO_MESSAGE, status: int = 403):
     return jsonify({"demo": True, "message": message}), status
 
 
+# ---- client IP behind the dashboard's same-origin API proxy -----------------
+
+def client_ip() -> str:
+    """The caller's IP. Behind the dashboard proxy (hash-dashboard middleware.ts),
+    X-Hash-Client-IP carries it; trust that only with the shared DEMO_PROXY_SECRET."""
+    secret = os.getenv("DEMO_PROXY_SECRET") or ""
+    sent = request.headers.get("X-Hash-Proxy-Secret") or ""
+    forwarded = (request.headers.get("X-Hash-Client-IP") or "").strip()
+    if secret and forwarded and hmac.compare_digest(sent.encode(), secret.encode()):
+        return forwarded[:64]
+    return (request.remote_addr or "unknown").strip()
+
+
+# ---- request rate limits for demo traffic -----------------------------------
+
+_rl_memory: dict = {}
+_rl_lock = threading.Lock()
+_rl_redis = None
+_rl_redis_ready = False
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name) or default))
+    except ValueError:
+        return default
+
+
+def _rate_redis():
+    global _rl_redis, _rl_redis_ready
+    if not _rl_redis_ready:
+        _rl_redis_ready = True
+        url = os.getenv("REDIS_URL")
+        if url:
+            try:
+                import redis  # optional dependency
+                _rl_redis = redis.Redis.from_url(url, socket_timeout=0.5, socket_connect_timeout=0.5)
+            except Exception:
+                _rl_redis = None
+    return _rl_redis
+
+
+def _hit(key: str, window: int) -> int:
+    client = _rate_redis()
+    if client is not None:
+        try:
+            pipe = client.pipeline()
+            pipe.incr(key)
+            pipe.expire(key, window + 5)
+            return int(pipe.execute()[0])
+        except Exception:
+            pass
+    bucket = key.rsplit(":", 1)[-1]
+    with _rl_lock:
+        if len(_rl_memory) > 5000:
+            for stale in [k for k in _rl_memory if not k.endswith(":" + bucket)]:
+                _rl_memory.pop(stale, None)
+        _rl_memory[key] = _rl_memory.get(key, 0) + 1
+        return _rl_memory[key]
+
+
+def demo_rate_limit_response(claims: dict):
+    """429 when a demo token or a demo client IP has made too many requests in
+    the current window (DEMO_RATE_WINDOW_SECONDS, default 300). Else None."""
+    window = _int_env("DEMO_RATE_WINDOW_SECONDS", 300)
+    now = time.time()
+    bucket = int(now // window)
+    retry_after = max(1, int((bucket + 1) * window - now))
+    token = (request.headers.get("Authorization") or "")[7:]
+    token_id = str(claims.get("jti") or hashlib.sha256(token.encode()).hexdigest()[:32])
+    checks = (
+        ("token", token_id, _int_env("DEMO_RATE_LIMIT_PER_TOKEN", 300)),
+        ("ip", client_ip(), _int_env("DEMO_RATE_LIMIT_PER_IP", 600)),
+    )
+    for kind, ident, limit in checks:
+        if _hit(f"demo-rl:{kind}:{ident}:{bucket}", window) > limit:
+            response = jsonify({"demo": True, "message": "Too many demo requests. Please wait a moment."})
+            response.status_code = 429
+            response.headers["Retry-After"] = str(retry_after)
+            return response
+    return None
+
+
 def check_demo_request(allow_write_paths: Iterable[str] = ()):
-    """Return a 403 response for a request the demo token may not make, else None."""
+    """Return a 403/429 response for a request the demo token may not make, else None."""
     claims = bearer_claims()
     path = request.path or ""
     if is_demo_claims(claims):
+        limited = demo_rate_limit_response(claims)
+        if limited is not None:
+            return limited
         origin = (request.headers.get("Origin") or "").rstrip("/")
         if origin and origin not in demo_allowed_origins():
             return demo_block_response("Demo sessions are only accepted from the demo dashboard.")
