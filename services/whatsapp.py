@@ -88,6 +88,9 @@ def process_one(message_id=None):
     suppressed = not policy.get(row['purpose'], False)
     if row.get('expires_at') and row['expires_at'] <= datetime.now(timezone.utc):
         suppressed = True
+    from utils.demo_mode import side_effects_blocked
+    if side_effects_blocked(row['vendor_id']):
+        suppressed = True  # public demo cafes never message anyone
     if row['purpose'] == 'promotions':
         consent = db.session.execute(text('SELECT 1 FROM whatsapp_contacts WHERE vendor_id=:v AND recipient=:p AND marketing_consent=true'), {'v':row['vendor_id'],'p':row['recipient']}).first()
         suppressed = suppressed or not consent
