@@ -40,6 +40,8 @@ def cafe_booking_url(vendor,prefs=None,cafe_name=None):
 
 
 def enqueue(vendor,recipient,template,values,key,note,purpose="updates",expires_at=None):
+    from utils.demo_mode import side_effects_blocked
+    if side_effects_blocked(vendor):return  # public demo cafes never message anyone
     mid=str(uuid.uuid5(uuid.NAMESPACE_URL,'hfg-whatsapp:'+key))
     db.session.execute(text('SELECT id FROM vendors WHERE id=:v FOR UPDATE'),{'v':vendor})
     if db.session.execute(text('SELECT 1 FROM whatsapp_outbox WHERE id=:id'),{'id':mid}).first():return

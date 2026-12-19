@@ -118,6 +118,16 @@ def create_app():
     from services.cafe_payment_policy import enforce_cafe_payment_policy
     app.before_request(enforce_cafe_payment_policy)
 
+    # Public demo (demo.hashforgamers.com): demo tokens are read-only, and the
+    # demo cafes are hidden from the Hash app's slot, game and booking endpoints.
+    from utils.demo_mode import install_demo_guard, install_public_hide
+    install_public_hide(app, (
+        r"^/api/getSlots/vendor/\d+", r"^/api/getSlotsBatch/vendor/\d+", r"^/api/games/vendor/\d+",
+        r"^/api/vendor/\d+/passes/available$", r"^/api/bookings/pricing-estimate$",
+        r"^/api/bookings$", r"^/api/bookings/confirm$", r"^/api/create_order$", r"^/api/redeem-voucher$",
+    ))
+    install_demo_guard(app)
+
     def _is_public_cacheable_path(path: str) -> bool:
         return (
             path.startswith("/api/getSlots/vendor/")
