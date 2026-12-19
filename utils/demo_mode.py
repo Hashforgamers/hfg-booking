@@ -34,6 +34,7 @@ DEMO_MESSAGE = "Demo mode: changes are not saved"
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 DEMO_SCOPE = "demo_read"
 DEFAULT_DEMO_ORIGINS = "https://demo.hashforgamers.com"
+CAFE_CLIENT_SOURCES = frozenset({"dashboard", "kiosk"})
 
 _VENDOR_PATH_RE = re.compile(r"/(?:vendors?|cafes?|cafe)/(\d+)(?=/|$)")
 # POST endpoints that only compute or read (slot grids, price quotes). The demo
@@ -211,7 +212,8 @@ def install_public_hide(app, path_patterns: Iterable[str]):
 
     A request whose path matches one of ``path_patterns`` (regular expressions)
     and names a demo cafe answers 404 unless it comes from a cafe session (owner,
-    staff or demo dashboard), which still needs the data.
+    staff or demo dashboard token, or the X-Client-Source header the dashboard and
+    kiosk send), which still needs the data.
     """
     compiled = tuple(re.compile(p) for p in path_patterns)
 
@@ -224,6 +226,10 @@ def install_public_hide(app, path_patterns: Iterable[str]):
         if not (request_vendor_ids() & demo_vendor_ids()):
             return None
         if is_cafe_staff_claims(bearer_claims()):
+            return None
+        # The cafe dashboard and kiosk tag every call (lib/network-runtime.ts);
+        # the Hash app does not. Hiding is about listings, not access control.
+        if (request.headers.get("X-Client-Source") or "").strip().lower() in CAFE_CLIENT_SOURCES:
             return None
         return jsonify({"message": "Cafe not found"}), 404
 

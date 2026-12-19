@@ -66,3 +66,8 @@ def test_whatsapp_enqueue_skips_demo_cafes():
     from services import whatsapp_automation
     # Returns before touching the database for a demo cafe.
     assert whatsapp_automation.enqueue(41, "+919999999999", {}, [], "k", "n") is None
+
+
+def test_cafe_dashboard_without_token_still_sees_demo_slots(client):
+    headers = {"X-Client-Source": "dashboard"}
+    assert client.get("/api/getSlots/vendor/41/game/1/20261219", headers=headers).status_code == 200
