@@ -25,6 +25,11 @@ def vendor_id_from_claims(claims):
 def permits(claims, vendor_id, permissions):
     if vendor_id_from_claims(claims) != vendor_id:
         return False
+    # Demo dashboard: a demo token may use its own demo cafe. The demo guard
+    # (utils/demo_mode.check_demo_request) already refuses every write it makes.
+    from utils.demo_mode import demo_vendor_ids, is_demo_claims
+    if is_demo_claims(claims):
+        return vendor_id in demo_vendor_ids()
     if claims.get("scope") == "vendor_access":
         staff = claims.get("staff") or {}
         return bool(set(staff.get("permissions") or []) & set(permissions))
