@@ -23,12 +23,16 @@ as they did before.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
+import threading
+import time
 from typing import Iterable, Optional
 
 import jwt
-from flask import jsonify, request
+from flask import has_request_context, jsonify, request
 
 DEMO_MESSAGE = "Demo mode: changes are not saved"
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -157,17 +161,189 @@ def demo_block_response(message: str = DEMO_MESSAGE, status: int = 403):
     return jsonify({"demo": True, "message": message}), status
 
 
+# ---- client IP behind the dashboard's same-origin API proxy -----------------
+
+def client_ip() -> str:
+    """The caller's IP. Behind the dashboard proxy (hash-dashboard middleware.ts),
+    X-Hash-Client-IP carries it; trust that only with the shared DEMO_PROXY_SECRET."""
+    secret = os.getenv("DEMO_PROXY_SECRET") or ""
+    sent = request.headers.get("X-Hash-Proxy-Secret") or ""
+    forwarded = (request.headers.get("X-Hash-Client-IP") or "").strip()
+    if secret and forwarded and hmac.compare_digest(sent.encode(), secret.encode()):
+        return forwarded[:64]
+    return (request.remote_addr or "unknown").strip()
+
+
+# ---- request rate limits for demo traffic -----------------------------------
+
+_rl_memory: dict = {}
+_rl_lock = threading.Lock()
+_rl_redis = None
+_rl_redis_ready = False
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name) or default))
+    except ValueError:
+        return default
+
+
+def _rate_redis():
+    global _rl_redis, _rl_redis_ready
+    if not _rl_redis_ready:
+        _rl_redis_ready = True
+        url = os.getenv("REDIS_URL")
+        if url:
+            try:
+                import redis  # optional dependency
+                _rl_redis = redis.Redis.from_url(url, socket_timeout=0.5, socket_connect_timeout=0.5)
+            except Exception:
+                _rl_redis = None
+    return _rl_redis
+
+
+def _hit(key: str, window: int) -> int:
+    client = _rate_redis()
+    if client is not None:
+        try:
+            pipe = client.pipeline()
+            pipe.incr(key)
+            pipe.expire(key, window + 5)
+            return int(pipe.execute()[0])
+        except Exception:
+            pass
+    bucket = key.rsplit(":", 1)[-1]
+    with _rl_lock:
+        if len(_rl_memory) > 5000:
+            for stale in [k for k in _rl_memory if not k.endswith(":" + bucket)]:
+                _rl_memory.pop(stale, None)
+        _rl_memory[key] = _rl_memory.get(key, 0) + 1
+        return _rl_memory[key]
+
+
+def demo_rate_limit_response(claims: dict):
+    """429 when a demo token or a demo client IP has made too many requests in
+    the current window (DEMO_RATE_WINDOW_SECONDS, default 300). Else None."""
+    window = _int_env("DEMO_RATE_WINDOW_SECONDS", 300)
+    now = time.time()
+    bucket = int(now // window)
+    retry_after = max(1, int((bucket + 1) * window - now))
+    token = (request.headers.get("Authorization") or "")[7:]
+    token_id = str(claims.get("jti") or hashlib.sha256(token.encode()).hexdigest()[:32])
+    checks = (
+        ("token", token_id, _int_env("DEMO_RATE_LIMIT_PER_TOKEN", 300)),
+        ("ip", client_ip(), _int_env("DEMO_RATE_LIMIT_PER_IP", 600)),
+    )
+    for kind, ident, limit in checks:
+        if _hit(f"demo-rl:{kind}:{ident}:{bucket}", window) > limit:
+            response = jsonify({"demo": True, "message": "Too many demo requests. Please wait a moment."})
+            response.status_code = 429
+            response.headers["Retry-After"] = str(retry_after)
+            return response
+    return None
+
+
+# ---- private data a demo visitor must never see -----------------------------
+# Demo cafes are real rows (Vortex still has the real Instagram connected), so
+# demo-token reads of private integrations and owner details are hidden here.
+
+# Reads answered as if the cafe had nothing set up: (path regex, status, body).
+DEMO_PRIVATE_READS = (
+    (re.compile(r"/bank-details/?$"), 404, {"success": False, "message": "No bank details found"}),
+    (re.compile(r"/bank-details/history/?$"), 200, {"success": True, "history": []}),
+    (re.compile(r"/documents/\d+/file/?$"), 404, {"success": False, "message": "Document not found"}),
+    (re.compile(r"/invoice/?$"), 404, {"success": False, "message": "Invoice not found"}),
+    (re.compile(r"/tax-profile/?$"), 200, {"success": True, "taxProfile": None, "tax_profile": None}),
+)
+
+# JSON keys whose string values are masked in every demo-token response.
+_PRIVATE_KEYS = frozenset({
+    "email", "owneremail", "contactemail", "phone", "phonenumber", "mobile", "mobilenumber", "contactphone",
+    "contactnumber", "ownerphone", "whatsappnumber", "accountnumber", "fullaccountnumber", "accountno",
+    "ifsc", "ifsccode", "upi", "upiid", "fullupiid", "vpa", "pan", "pannumber", "panno", "gst", "gstin",
+    "gstnumber", "gstno", "accountholdername", "accountholder", "razorpaycustomerid", "razorpaysubscriptionid",
+    "mandateid", "tokenid", "accesstoken", "refreshtoken", "password", "secret",
+})
+_PRIVATE_SUFFIXES = ("email", "phone", "phonenumber", "mobile", "accountnumber", "upiid")
+# Links to uploaded KYC documents are dropped (None), not masked.
+_DROPPED_KEYS = frozenset({"documenturl", "fileurl", "signedurl", "documentfileurl"})
+MASK = "••••••"
+
+
+def demo_hides_private() -> bool:
+    """True while serving a demo-token request: private integrations read as empty."""
+    return has_request_context() and is_demo_claims(bearer_claims())
+
+
+def _private_key(key) -> bool:
+    norm = re.sub(r"[^a-z0-9]", "", str(key).lower())
+    return norm in _PRIVATE_KEYS or norm.endswith(_PRIVATE_SUFFIXES)
+
+
+def _mask_item(key, value):
+    norm = re.sub(r"[^a-z0-9]", "", str(key).lower())
+    if norm in _DROPPED_KEYS and isinstance(value, str):
+        return None
+    if _private_key(key) and isinstance(value, str) and value:
+        return MASK
+    return mask_private(value)
+
+
+def mask_private(value):
+    if isinstance(value, dict):
+        return {k: _mask_item(k, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [mask_private(v) for v in value]
+    return value
+
+
+def demo_private_read_response():
+    if request.method not in ("GET", "HEAD"):
+        return None
+    for pattern, status, body in DEMO_PRIVATE_READS:
+        if pattern.search(request.path or ""):
+            response = jsonify(dict(body, demo=True))
+            response.status_code = status
+            response.headers["Cache-Control"] = "no-store"
+            return response
+    return None
+
+
+def mask_demo_response(response):
+    """after_request: mask owner contact, bank, tax and token fields for demo tokens."""
+    try:
+        if response.direct_passthrough or not response.is_json or not is_demo_claims(bearer_claims()):
+            return response
+        data = response.get_json(silent=True)
+        if data is None:
+            return response
+        masked = mask_private(data)
+        if masked != data:
+            import json as _json
+            response.set_data(_json.dumps(masked))
+    except Exception:
+        pass
+    return response
+
+
 def check_demo_request(allow_write_paths: Iterable[str] = ()):
-    """Return a 403 response for a request the demo token may not make, else None."""
+    """Return a 403/429 response for a request the demo token may not make, else None."""
     claims = bearer_claims()
     path = request.path or ""
     if is_demo_claims(claims):
+        limited = demo_rate_limit_response(claims)
+        if limited is not None:
+            return limited
         origin = (request.headers.get("Origin") or "").rstrip("/")
         if origin and origin not in demo_allowed_origins():
             return demo_block_response("Demo sessions are only accepted from the demo dashboard.")
         targets = request_vendor_ids()
         if targets and not targets <= demo_vendor_ids():
             return demo_block_response("Demo sessions can only open the demo cafes.")
+        private = demo_private_read_response()
+        if private is not None:
+            return private
         if request.method in READ_METHODS:
             return None
         if request.method == "POST" and READ_ONLY_POST_RE.search(path):
@@ -194,6 +370,7 @@ def install_demo_guard(app, allow_write_paths: Iterable[str] = ()):
         return check_demo_request(allowed)
 
     app.before_request_funcs.setdefault(None, []).insert(0, _demo_guard)
+    app.after_request(mask_demo_response)
     return _demo_guard
 
 
