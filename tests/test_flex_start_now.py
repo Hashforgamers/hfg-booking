@@ -1,0 +1,40 @@
+"""A walk-in starts when it is confirmed, not when the desk form was opened."""
+from datetime import datetime, time, timedelta
+
+import pytest
+
+from test_flex_booking_db import D, D2, enable, env  # noqa: F401  (env is a fixture)
+
+
+def at(hour, minute, day=D):
+    return datetime.combine(day, time(hour, minute))
+
+
+def body(opened, **extra):
+    return dict(gameId=1, startAt=opened.isoformat() + "+05:30", durationMinutes=60, **extra)
+
+
+def test_start_now_uses_the_server_clock(env):
+    enable(env)
+    # Form opened at 20:21, confirmed at 20:34: the gamer paid for an hour and gets one.
+    _, _, start, minutes = env.controller.parse_request(1, body(at(20, 21), startNow=True), now=at(20, 34))
+    assert (start, minutes) == (at(20, 34), 60)
+
+
+def test_chosen_times_and_extensions_keep_their_start(env):
+    enable(env)
+    parse = lambda **extra: env.controller.parse_request(1, body(at(20, 21), **extra), now=at(20, 34))[2]
+    assert parse() == at(20, 21)
+    assert parse(startNow="yes") == at(20, 21)
+    assert parse(startNow=True, extendsBookingId=5) == at(20, 21)
+
+
+@pytest.mark.parametrize("opened,confirmed,day", [(at(23, 40), at(23, 40), D), (at(23, 55), at(0, 5, D2), D2)])
+def test_two_hours_over_midnight(env, opened, confirmed, day):
+    enable(env)
+    request = dict(body(opened, startNow=True), durationMinutes=120)
+    quote = env.controller.build_quote(1, request, now=confirmed)
+    assert quote["window"]["start_at"] == confirmed.isoformat() + "+05:30"
+    assert quote["window"]["end_at"] == (confirmed + timedelta(hours=2)).isoformat() + "+05:30"
+    assert quote["booked_date"] == day.isoformat() and quote["live"] and quote["available"]
+    assert quote["blocked_slots"][-1]["date"] == D2.isoformat()

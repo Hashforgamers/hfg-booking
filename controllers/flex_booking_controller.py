@@ -136,7 +136,10 @@ def parse_request(vendor_id, data, now=None):
     settings = flex_booking.require_enabled(vendor_id)
     game = _game(vendor_id, data.get("gameId") if data.get("gameId") is not None else data.get("game_id"))
     minutes = ft.validate_duration(data.get("durationMinutes", data.get("duration_minutes")), settings)
-    start = ft.to_ist_naive(data.get("startAt", data.get("start_at")), now)
+    # "Now" is this moment on the server, not when the desk form was opened. An
+    # extension always starts at the booking's end.
+    start_now = data.get("startNow") is True and not data.get("extendsBookingId")
+    start = ft.to_ist_naive(None if start_now else data.get("startAt", data.get("start_at")), now)
     return settings, game, start, minutes
 
 

@@ -196,6 +196,13 @@ and `bookedDate` may be omitted (derived). The response adds `timing_mode`,
 the same optional `timing_mode/start_at/end_at/duration_minutes`; their
 `time[].start_time/end_time` carry the exact window.
 
+`startNow: true` (create and quote, optional) ignores `startAt` and starts at the server's current
+minute, so a walk-in form opened at 20:21 and confirmed at 20:34 books 20:34. Extensions ignore it.
+
+Checking in late also applies the cafe's `late_arrival_policy` (hfg-dashboard-service
+`app/services/late_start.py`): `shift_if_free` gives the full booked time, up to the next booking on
+the PC, a full slot or closing time; `keep_end` leaves the booked end.
+
 ### `POST /vendor/<vendor_id>/flex-booking/<booking_id>/arrival` (booking.manage)
 Body: `{"arrivedAt": "now" | ISO, "policy"?: "keep_end" | "shift_if_free"}` (default = cafe setting).
 200: `{"success": true, "booking_id", "timing_mode": "flex", "policy", "start_at", "end_at", "console_id", "added_slots": [...], "released_slots": [...], "price_change": 0.0}`.
