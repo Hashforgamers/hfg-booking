@@ -11449,7 +11449,7 @@ def get_time_wallet(vendor_id, user_id):
 
 
 NON_GAMING_BOOKING_TYPES = {"extra", "additional_meals", "extra_controller", "settlement_waive_off",
-                            "early_release_credit", "early_release_refund"}
+                            "early_release_credit", "early_release_refund", "meal_return"}
 VOID_SETTLEMENTS = {"cancelled", "canceled", "refunded", "reversed", "rejected"}
 
 

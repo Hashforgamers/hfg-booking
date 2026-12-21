@@ -98,6 +98,8 @@ def create_app():
     from controllers.desk_operations import desk
     from controllers.desk_meal_sale import desk_meal_sale
     app.register_blueprint(desk_meal_sale, url_prefix="/api")
+    from controllers.meal_returns import meal_returns
+    app.register_blueprint(meal_returns, url_prefix="/api")
     app.register_blueprint(desk, url_prefix="/api")
     app.register_blueprint(booking_blueprint, url_prefix="/api")
     app.register_blueprint(slot_blueprint, url_prefix="/api")

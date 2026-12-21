@@ -260,6 +260,20 @@ def post_sale(vendor_id):
     return jsonify(success=True, sale=sale), 201 if created else 200
 
 
+def sale_returns(sale_ids):
+    """{sale_id: {"returned": {menu_item_id: qty}, "refunded": rupees}}; empty before the migration."""
+    if not sale_ids or not db.session.execute(text("SELECT to_regclass('meal_returns')")).scalar():
+        return {}
+    out = {}
+    for row in db.session.execute(text("""SELECT meal_sale_id, menu_item_id, SUM(quantity) AS qty, SUM(refunded) AS refunded
+        FROM meal_returns WHERE meal_sale_id = ANY(:ids) GROUP BY meal_sale_id, menu_item_id"""),
+            {"ids": [int(i) for i in sale_ids]}).mappings():
+        entry = out.setdefault(int(row["meal_sale_id"]), {"returned": {}, "refunded": 0})
+        entry["returned"][str(row["menu_item_id"])] = int(row["qty"])
+        entry["refunded"] += int(row["refunded"] or 0)
+    return out
+
+
 @desk_meal_sale.get("/vendor/<int:vendor_id>/meal-sales")
 @require_vendor_permission("booking.manage")
 def list_sales(vendor_id):
@@ -268,4 +282,10 @@ def list_sales(vendor_id):
     rows = db.session.execute(text(SALE_SELECT + """ WHERE s.vendor_id=:v AND s.created_at >= :start
         ORDER BY s.created_at DESC, s.id DESC LIMIT 100"""), {"v": vendor_id, "start": start_ist}).mappings().all()
     sales = [_sale_json(r) for r in rows]
-    return jsonify(success=True, sales=sales, total=sum(s["total"] for s in sales))
+    # Items handed back later (controllers/meal_returns.py); 'refunded' is what was paid back.
+    returns = sale_returns([s["id"] for s in sales])
+    for sale in sales:
+        back = returns.get(sale["id"], {})
+        sale["returned"] = back.get("returned", {})
+        sale["refunded"] = int(back.get("refunded", 0))
+    return jsonify(success=True, sales=sales, total=sum(s["total"] - s["refunded"] for s in sales))
