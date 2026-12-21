@@ -196,8 +196,11 @@ and `bookedDate` may be omitted (derived). The response adds `timing_mode`,
 the same optional `timing_mode/start_at/end_at/duration_minutes`; their
 `time[].start_time/end_time` carry the exact window.
 
-`startNow: true` (create and quote, optional) ignores `startAt` and starts at the server's current
-minute, so a walk-in form opened at 20:21 and confirmed at 20:34 books 20:34. Extensions ignore it.
+`startNow: true` (create and quote, optional) ignores `startAt` and starts at the server's
+clock, so a walk-in form opened at 20:21 and confirmed at 20:34 books 20:34. Windows are whole minutes:
+confirmed at 20:34:28 it books 20:35 and is live at once, so the gamer never loses the 28 seconds. It
+keeps 20:34 when 20:35 would refuse the session or lose a free station (a booking right after it).
+Deploy hfg-dashboard-service first: it lets the PC unlock before that minute. Extensions ignore it.
 
 Checking in late also applies the cafe's `late_arrival_policy` (hfg-dashboard-service
 `app/services/late_start.py`): `shift_if_free` gives the full booked time, up to the next booking on
