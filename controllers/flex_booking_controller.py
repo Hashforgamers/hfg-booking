@@ -132,23 +132,56 @@ def extension_grace(previous):
     return ft.EXTENSION_PAST_GRACE if previous and previous.get("book_status") == "current" else None
 
 
+def starts_now(data):
+    """True for a walk-in that starts as it is confirmed. An extension always
+    starts at the booking's end."""
+    return data.get("startNow") is True and not data.get("extendsBookingId")
+
+
+def squad_request(data):
+    squad = data.get("squadDetails") if isinstance(data.get("squadDetails"), dict) else {}
+    players = data.get("players") or squad.get("playerCount") or 1
+    return players, bool(squad.get("enabled", int(players or 1) > 1))
+
+
+def full_minute_start(vendor_id, data, game, start, minutes, settings, now):
+    """Start of a walk-in confirmed at ``now``, whose current minute is ``start``.
+
+    Windows are whole minutes, so starting at 3:32 when it is 3:32:28 would cost
+    the gamer 28 seconds. Start at 3:33 instead, unless that minute would refuse
+    the session or lose a station that is free from 3:32.
+    """
+    if start >= now:
+        return start
+    later = start + timedelta(minutes=1)
+    try:
+        units = squad_rules(vendor_id, game, *squad_request(data))["units"]
+        plan, _ = flex_booking.plan_window(vendor_id, game.id, later, minutes, settings, units, now)
+        free = {s["console_id"] for s in flex_booking.stations(vendor_id, game.id, plan, now) if s["available"]}
+        plan, _ = flex_booking.plan_window(vendor_id, game.id, start, minutes, settings, units, now)
+        kept = {s["console_id"] for s in flex_booking.stations(vendor_id, game.id, plan, now) if s["available"]}
+    except (FlexError, TypeError, ValueError):
+        return start  # The normal checks report what is wrong.
+    return later if kept <= free else start
+
+
 def parse_request(vendor_id, data, now=None):
     settings = flex_booking.require_enabled(vendor_id)
     game = _game(vendor_id, data.get("gameId") if data.get("gameId") is not None else data.get("game_id"))
     minutes = ft.validate_duration(data.get("durationMinutes", data.get("duration_minutes")), settings)
-    # "Now" is this moment on the server, not when the desk form was opened. An
-    # extension always starts at the booking's end.
-    start_now = data.get("startNow") is True and not data.get("extendsBookingId")
-    start = ft.to_ist_naive(None if start_now else data.get("startAt", data.get("start_at")), now)
+    if starts_now(data):
+        # "Now" is this moment on the server, not when the desk form was opened.
+        now = now or now_ist()
+        start = full_minute_start(vendor_id, data, game, ft.to_ist_naive(None, now), minutes, settings, now)
+    else:
+        start = ft.to_ist_naive(data.get("startAt", data.get("start_at")), now)
     return settings, game, start, minutes
 
 
 def build_quote(vendor_id, data, now=None):
     now = now or now_ist()
     settings, game, start, minutes = parse_request(vendor_id, data, now)
-    squad_payload = data.get("squadDetails") if isinstance(data.get("squadDetails"), dict) else {}
-    players = data.get("players") or squad_payload.get("playerCount") or 1
-    squad = squad_rules(vendor_id, game, players, bool(squad_payload.get("enabled", int(players or 1) > 1)))
+    squad = squad_rules(vendor_id, game, *squad_request(data))
     previous = None
     if data.get("extendsBookingId"):
         previous = previous_flex_booking(vendor_id, data["extendsBookingId"], start)
@@ -175,7 +208,7 @@ def build_quote(vendor_id, data, now=None):
                    "start": ft.clock(plan.start), "end": ft.clock(plan.end), "duration_minutes": minutes,
                    "label": f"{ft.clock(plan.start)} – {ft.clock(plan.end)}",
                    "crosses_midnight": plan.end.date() != plan.start.date()},
-        "live": plan.start <= now < plan.end,
+        "live": starts_now(data) or plan.start <= now < plan.end,
         "booked_date": plan.base.day.isoformat(),
         "base_slot_id": plan.base.slot_id,
         "blocked_slots": plan.slot_payload(),

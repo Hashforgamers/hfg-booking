@@ -5213,10 +5213,12 @@ def new_booking(vendor_id, payload=None):
         flex_settings = None
         flex_occurrences = []
         flex_previous = None
+        flex_starts_now = False  # Live at once, though its window may open on the next full minute.
         if str(data.get("timingMode") or "").strip().lower() == "flex":
-            from controllers.flex_booking_controller import parse_request as flex_parse, previous_flex_booking, extension_grace
+            from controllers.flex_booking_controller import parse_request as flex_parse, previous_flex_booking, extension_grace, starts_now
             from services import flex_booking
             flex_settings, flex_game, flex_start, flex_minutes = flex_parse(vendor_id, data)
+            flex_starts_now = starts_now(data)
             if desk_mode == 'pass':
                 raise FlexError("Pass checkout uses slot times. Choose slot times for pass customers.", 400, "pass_not_supported")
             if data.get("extendsBookingId"):
@@ -5660,7 +5662,7 @@ def new_booking(vendor_id, payload=None):
                 if not requested_consoles and is_rapid_booking and console_id not in (None, ""):
                     requested_consoles = [int(console_id)]
                 flex_now = datetime.now(IST).replace(tzinfo=None)
-                if assign_later and not requested_consoles and not flex_previous and flex_plan.start > flex_now:
+                if assign_later and not requested_consoles and not flex_previous and not flex_starts_now and flex_plan.start > flex_now:
                     flex_booking.check_capacity(vendor_id, available_game.id, flex_plan, slot_units_required)
                 else:
                     flex_console_ids, _ = flex_booking.pick_consoles(
@@ -6277,7 +6279,7 @@ def new_booking(vendor_id, payload=None):
             if slot_start != previous_live_end:
                 reserved_console_ids = []
             is_continuation = bool(reserved_console_ids)
-            if is_continuation or slot_start <= now_ist < slot_end:
+            if is_continuation or flex_starts_now or slot_start <= now_ist < slot_end:
                 is_pc_squad = bool(
                     squad_enabled and _requires_multi_console_units(available_game.game_name or "", vendor_id=vendor_id)
                 )
