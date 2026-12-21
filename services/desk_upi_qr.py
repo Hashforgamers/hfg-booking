@@ -124,7 +124,25 @@ def _close_at_provider(qr_id):
         current_app.logger.warning('desk_upi_qr: could not close QR %s', qr_id)
 
 
-def create_qr(vendor_id, booking_id, booking_types=None, waive_off_amount=0, actor=None, extra_booking_ids=None):
+def _bill_played_time(vendor_id, booking_ids, played_until):
+    """Charge pay-later rows only for the time played before pricing the QR."""
+    from models.booking import Booking
+    from models.transaction import Transaction
+    from services import played_time
+    from services.overtime_quote import OvertimeError, parse_played_until
+    try:
+        until = parse_played_until(played_until)
+        for bid in booking_ids:
+            booking = Booking.query.filter_by(id=bid).first()
+            rows = Transaction.query.filter(Transaction.booking_id == bid).with_for_update().all()
+            played_time.apply(db.session, vendor_id, booking, rows, played_until=until)
+    except OvertimeError as error:
+        raise QrError(error.message, error.status)
+    db.session.flush()
+
+
+def create_qr(vendor_id, booking_id, booking_types=None, waive_off_amount=0, actor=None, extra_booking_ids=None,
+              bill_played_time=False, played_until=None):
     """One QR for a booking's pending rows; extra_booking_ids joins a multi-slot desk booking into one bill."""
     actor = actor or {}
     try:
@@ -146,6 +164,9 @@ def create_qr(vendor_id, booking_id, booking_types=None, waive_off_amount=0, act
                                         WHERE b.id = ANY(:b) ORDER BY b.id FOR UPDATE OF b'''), {'b': booking_ids}).mappings().all()
     if len(owners) != len(booking_ids) or any(o['vendor_id'] != vendor_id for o in owners):
         raise QrError('Booking not found.', 404)
+
+    if bill_played_time:
+        _bill_played_time(vendor_id, booking_ids, played_until)
 
     rows = _pending_rows(booking_ids, types or None)
     total = sum((_line_total(r) for r in rows), Decimal('0'))
@@ -178,7 +199,8 @@ def create_qr(vendor_id, booking_id, booking_types=None, waive_off_amount=0, act
             db.session.execute(text("UPDATE desk_upi_collections SET status='closed', updated_at=now() WHERE id=:id AND status IN ('creating','open')"),
                                {'id': existing['id']})
         db.session.commit()
-        return create_qr(vendor_id, booking_id, types, waive_off_amount, actor, extra_booking_ids)
+        return create_qr(vendor_id, booking_id, types, waive_off_amount, actor, extra_booking_ids,
+                         bill_played_time, played_until)
 
     cafe = db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'), {'v': vendor_id}).scalar() or 'Hash cafe'
     cid = str(uuid.uuid4())

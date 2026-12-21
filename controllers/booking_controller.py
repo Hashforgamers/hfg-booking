@@ -9785,6 +9785,26 @@ def booking_payment_summary(booking_id):
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+@booking_blueprint.route('/booking/<int:booking_id>/played-time-quote', methods=['GET'])
+@require_vendor_permission("booking.manage")
+def booking_played_time_quote(booking_id):
+    """What an unpaid pay-later booking costs if play ends now (or at played_until)."""
+    from services import played_time as played_time_billing
+    from services.overtime_quote import parse_played_until, OvertimeError
+    booking = Booking.query.filter_by(id=booking_id).first()
+    if not booking:
+        return jsonify(success=False, message='Booking not found'), 404
+    rows = Transaction.query.filter(Transaction.booking_id == booking_id).all()
+    try:
+        result = played_time_billing.quote(db.session, int(g.vendor_id), booking, rows,
+                                           played_until=parse_played_until(request.args.get('played_until')))
+    except OvertimeError as exc:
+        return jsonify(success=False, message=exc.message), exc.status
+    response = jsonify(success=True, quote=result)
+    response.headers['Cache-Control'] = 'no-store'
+    return response, 200
+
+
 @booking_blueprint.route('/booking/<int:booking_id>/settle-pending', methods=['POST'])
 @require_vendor_permission("booking.manage")
 def settle_pending_booking_transactions(booking_id):
@@ -9806,6 +9826,21 @@ def settle_pending_booking_transactions(booking_id):
         booking = Booking.query.filter_by(id=booking_id).first()
         if not booking:
             return jsonify({"success": False, "message": "Booking not found"}), 404
+
+        # Pay-later time is charged only up to when play ended.
+        played_time = None
+        if body.get("bill_played_time"):
+            from services import played_time as played_time_billing
+            from services.overtime_quote import parse_played_until, OvertimeError
+            vendor_of_booking = booking.game.vendor_id if booking.game else g.vendor_id
+            booking_rows = Transaction.query.filter(Transaction.booking_id == booking_id).with_for_update().all()
+            try:
+                played_time = played_time_billing.apply(
+                    db.session, vendor_of_booking, booking, booking_rows,
+                    played_until=parse_played_until(body.get("played_until")))
+            except OvertimeError as exc:
+                db.session.rollback()
+                return jsonify(success=False, message=exc.message), exc.status
 
         include_types = body.get("booking_types") or ["extra", "additional_meals", "pay_at_cafe"]
         include_types = [str(x).strip().lower() for x in include_types if str(x).strip()]
@@ -9930,6 +9965,7 @@ def settle_pending_booking_transactions(booking_id):
             "settled_count": len(settled_ids),
             "settled_amount": round(max(settled_amount - applied_waive_off, 0.0), 2),
             "applied_waive_off": round(applied_waive_off, 2),
+            "played_time": played_time,
             "payment_status": {
                 "label": "Extra Payment Required" if summary["amount_due"] > 0 else "Settled",
                 "amount_paid": summary["amount_paid"],

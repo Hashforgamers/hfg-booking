@@ -62,7 +62,7 @@ def create(vendor_id, booking_id):
     body = request.get_json(silent=True) or {}
     try:
         state = qr.create_qr(vendor_id, booking_id, body.get('booking_types'), body.get('waive_off_amount') or 0, _actor(),
-                             body.get('booking_ids'))
+                             body.get('booking_ids'), bool(body.get('bill_played_time')), body.get('played_until'))
         return jsonify(success=True, **state), 201
     except Exception as error:
         return _fail(error)
