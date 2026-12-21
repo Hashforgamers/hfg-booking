@@ -188,6 +188,16 @@ def create_sale(vendor_id, data):
         raise SaleError("These items have no price. Set prices in Food & Extras first.")
     if discount > subtotal:
         raise SaleError("Discount can't be more than the bill.")
+    user_id = _find_user(phone)
+    member_discount = 0
+    if data.get("apply_membership") is True and user_id:
+        # Cafe membership: the plan's food % comes off the bill, after any staff discount.
+        from services.memberships import active_membership, rupees
+        member = active_membership(vendor_id, user_id, datetime.now(IST).date())
+        if member:
+            member_discount = min(subtotal - discount,
+                                  rupees(Decimal(subtotal - discount) * int(member["plan"].get("food_discount_percent") or 0) / 100))
+    discount += member_discount
     expected = data.get("expected_total")
     total = subtotal - discount
     if expected is not None:
@@ -201,7 +211,6 @@ def create_sale(vendor_id, data):
             db.session.execute(text("UPDATE extra_service_menus SET stock_quantity=GREATEST(0, stock_quantity-:q) WHERE id=:id"),
                                {"q": qty, "id": item_id})
 
-    user_id = _find_user(phone)
     actor = _actor()
     gst = _gst(vendor_id, total)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -228,7 +237,9 @@ def create_sale(vendor_id, data):
         "items": json.dumps(items), "sub": subtotal, "disc": discount, "total": total,
         "mode": mode, "key": key, "sid": actor["staff_id"], "sname": actor["staff_name"],
     })
-    return _existing(vendor_id, key), True
+    sale = _existing(vendor_id, key)
+    sale["member_discount"] = member_discount
+    return sale, True
 
 
 @desk_meal_sale.post("/vendor/<int:vendor_id>/meal-sales")

@@ -6021,6 +6021,60 @@ def new_booking(vendor_id, payload=None):
                     PassService.calculate_slot_hours(booking.slot_id, desk_pass.cafe_pass),
                     'dashboard_booking', booking_id=booking.id)
 
+        # Cafe membership: % off gaming and food plus free off-peak PC minutes. Applied only
+        # when the desk asks for it, and checked against the discount the desk showed.
+        membership_applied = None
+        membership_discount_total = 0.0
+        if data.get("applyMembership") is True and not desk_pass and bookings:
+            from services.memberships import active_membership
+            from controllers.memberships import quote_for
+            member = active_membership(vendor_id, user.id, booked_date_obj, lock=True)
+            if member:
+                if flex_plan:
+                    member_spans = {(flex_plan.start, flex_plan.end)}
+                else:
+                    member_spans = set()
+                    for booking in bookings:
+                        slot_obj = runtime_slot_map.get(int(booking.slot_id))
+                        if not slot_obj:
+                            continue
+                        span_start = datetime.combine(booked_date_obj, slot_obj.start_time)
+                        span_end = datetime.combine(booked_date_obj, slot_obj.end_time)
+                        if span_end <= span_start:
+                            span_end += timedelta(days=1)
+                        member_spans.add((span_start, span_end))
+                if member_spans:
+                    _, member_quote = quote_for(
+                        vendor_id, user.id, console_group_for_pricing, sorted(member_spans),
+                        max(total_base_before_discount - squad_discount_total, 0.0), total_meals_cost,
+                        membership=member,
+                    )
+                    shown = data.get("membershipDiscount")
+                    if shown is not None and round(float(shown)) != member_quote["total"]:
+                        raise FlexError(
+                            f"The member discount is now ₹{member_quote['total']}. Check the bill and confirm again.",
+                            409, "membership_discount_changed", membership_discount=member_quote["total"],
+                        )
+                    membership_discount_total = float(member_quote["total"])
+                    membership_applied = {
+                        "membership_id": member["id"],
+                        "plan_name": member["plan"].get("name"),
+                        "ends_on": member["ends_on"],
+                        **member_quote,
+                    }
+        membership_discount_per_slot = membership_discount_total / len(bookings) if bookings else 0.0
+        if membership_applied:
+            if squad_enabled:
+                normalized_squad_details["membership"] = membership_applied
+            for booking in bookings:
+                member_details = dict(booking.squad_details or {})
+                member_details.setdefault("enabled", False)
+                member_details["membership"] = membership_applied
+                booking.squad_details = member_details
+            from services.memberships import record_free_minutes
+            record_free_minutes(member, bookings[0].id, membership_applied["free_minutes"],
+                                membership_applied["free_minutes_value"])
+
         actor = resolve_transaction_actor(request, default_source="dashboard")
         payment_use_case = normalize_payment_use_case(payment_type, actor["source_channel"])
         settlement_status = resolve_settlement_status(payment_use_case)
@@ -6044,7 +6098,7 @@ def new_booking(vendor_id, payload=None):
                 base_slot_price = float(pricing.get("base_slot_price") or 0.0)
                 slot_discount = float(pricing.get("slot_discount") or 0.0)
                 projected_credit_charge += max(
-                    (base_slot_price + meals_cost_per_slot) - (waive_off_per_slot + slot_discount),
+                    (base_slot_price + meals_cost_per_slot) - (waive_off_per_slot + slot_discount + membership_discount_per_slot),
                     0.0,
                 )
             projected_credit_charge += max(float(extra_controller_fare or 0.0), 0.0)
@@ -6061,7 +6115,7 @@ def new_booking(vendor_id, payload=None):
             slot_meal_cost = meals_cost_per_slot
             
             original_amount = base_slot_price + slot_meal_cost
-            discounted_amount = waive_off_per_slot + slot_discount
+            discounted_amount = waive_off_per_slot + slot_discount + membership_discount_per_slot
             final_amount = max(original_amount - discounted_amount, 0.0)
             if desk_pass:
                 discounted_amount = original_amount
@@ -6478,7 +6532,8 @@ def new_booking(vendor_id, payload=None):
         # Calculate total amount paid
         total_base_cost = total_base_before_discount
         total_paid = max(
-            total_base_cost + total_meals_cost + extra_controller_fare - waive_off_total - squad_discount_total,
+            total_base_cost + total_meals_cost + extra_controller_fare - waive_off_total - squad_discount_total
+            - membership_discount_total,
             0.0
         )
 
@@ -6567,11 +6622,14 @@ def new_booking(vendor_id, payload=None):
             "extra_controller_fare": extra_controller_fare,
             "extra_controller_qty": extra_controller_qty,
             "waive_off_amount": waive_off_total,
+            "membership_discount_amount": membership_discount_total,
+            "membership": membership_applied,
             "final_amount": total_paid,
             "pricing_engine": {
                 "slot_base_total": round(total_base_cost, 2),
                 "squad_discount_amount": round(squad_discount_total, 2),
                 "manual_waive_off_amount": round(waive_off_total, 2),
+                "membership_discount_amount": round(membership_discount_total, 2),
                 "meals_total": round(total_meals_cost, 2),
                 "extra_controller_total": round(extra_controller_fare, 2),
                 "final_amount": round(total_paid, 2),
@@ -10064,10 +10122,20 @@ def add_meals_to_booking(booking_id):
         # Create additional transaction record for meal increment only.
         user = db.session.query(User).filter_by(id=booking.user_id).first()
         booking_date = datetime.utcnow().date()
-        gst = calculate_gst_breakdown(vendor_id, total_meals_cost)
+        # A session billed with a cafe membership gets the plan's food % on food added later too.
+        member_food_discount = 0.0
+        booked_membership = (booking.squad_details or {}).get("membership") if isinstance(booking.squad_details, dict) else None
+        if booked_membership and total_meals_cost > 0:
+            from services.memberships import rupees
+            member_food_discount = float(min(
+                rupees(total_meals_cost),
+                rupees(Decimal(str(total_meals_cost)) * int(booked_membership.get("food_percent") or 0) / 100),
+            ))
+        meals_payable = max(float(total_meals_cost) - member_food_discount, 0.0)
+        gst = calculate_gst_breakdown(vendor_id, meals_payable)
         
         app_fee_amount = resolve_app_fee_amount(
-            total_meals_cost,
+            meals_payable,
             data,
             source_channel=actor["source_channel"],
         )
@@ -10080,8 +10148,8 @@ def add_meals_to_booking(booking_id):
             booking_time=datetime.utcnow().time(),
             user_name=user.name if user else "Unknown User",
             original_amount=total_meals_cost,
-            discounted_amount=0,
-            amount=total_meals_cost,
+            discounted_amount=member_food_discount,
+            amount=meals_payable,
             mode_of_payment=mode_for_transaction,
             payment_use_case=payment_use_case,
             booking_type="additional_meals",
@@ -10093,7 +10161,7 @@ def add_meals_to_booking(booking_id):
             base_amount=0.0,
             meals_amount=total_meals_cost,
             controller_amount=0.0,
-            waive_off_amount=0.0,
+            waive_off_amount=member_food_discount,
             app_fee_amount=float(app_fee_amount or 0.0),
             taxable_amount=gst["taxable_amount"],
             gst_rate=gst["gst_rate"],
@@ -10123,7 +10191,8 @@ def add_meals_to_booking(booking_id):
                 "settle_on_release": bool(settle_on_release),
                 "payment_use_case": payment_use_case,
                 "settlement_status": settlement_status,
-                "amount_added": float(total_meals_cost),
+                "amount_added": float(meals_payable),
+                "membership_discount_amount": member_food_discount,
             }
             try:
                 socketio.emit("booking_payment_update", payload, to=f"vendor_{int(vendor_id)}")
@@ -10197,6 +10266,7 @@ def add_meals_to_booking(booking_id):
             "message": "Meals added successfully",
             "booking_id": booking_id,
             "total_meals_cost": float(total_meals_cost),
+            "membership_discount_amount": member_food_discount,
             "squad_member": {
                 "member_position": squad_member_position,
                 "member_user_id": squad_member_user_id,
