@@ -190,6 +190,9 @@ def create_sale(vendor_id, data):
         raise SaleError("Discount can't be more than the bill.")
     user_id = _find_user(phone)
     member_discount = 0
+    if data.get("apply_membership") is True and phone:
+        from services.member_profiles import find_customer
+        user_id = find_customer(vendor_id, phone) or user_id
     if data.get("apply_membership") is True and user_id:
         # Cafe membership: the plan's food % comes off the bill, after any staff discount.
         from services.memberships import active_membership, rupees

@@ -2,7 +2,8 @@
 
 A plan gives % off PC time, % off console/room time, % off food, and a monthly
 allowance of free off-peak PC minutes. Every amount is whole rupees, rounded half up.
-Free minutes come off first; the gaming % then applies to what is left.
+Free minutes come off first; the gaming % then applies to what is left. In the member's
+birthday month the plan's birthday % replaces the gaming % when it is higher.
 """
 import re
 from datetime import date, datetime, time, timedelta
@@ -13,7 +14,7 @@ from sqlalchemy import text
 from db.extensions import db
 
 DEFAULT_SETTINGS = {"offpeak_start": "10:00", "offpeak_end": "16:00", "offpeak_weekdays_only": False}
-PERCENT_FIELDS = ("pc_discount_percent", "console_discount_percent", "food_discount_percent")
+PERCENT_FIELDS = ("pc_discount_percent", "console_discount_percent", "food_discount_percent", "birthday_discount_percent")
 MAX_PERKS = 10
 
 
@@ -134,18 +135,28 @@ def active_membership(vendor_id, user_id, on_day=None, lock=False):
         WHERE f.membership_id=:m AND COALESCE(lower(b.status), '') NOT IN ('cancelled', 'canceled', 'rejected')"""),
         {"m": row["id"]}).scalar() or 0
     plan = dict(row["plan"])
+    if "birthday_discount_percent" not in plan:
+        # Sold before birthday offers existed: give the member the plan's current one.
+        plan["birthday_discount_percent"] = int(db.session.execute(text(
+            "SELECT birthday_discount_percent FROM membership_plans WHERE id=:p"), {"p": row["plan_id"]}).scalar() or 0)
+    who = db.session.execute(text("""SELECT p.member_code, COALESCE(p.dob, u.dob) AS dob FROM users u
+        LEFT JOIN cafe_member_profiles p ON p.user_id=u.id AND p.vendor_id=:v WHERE u.id=:u"""),
+        {"v": vendor_id, "u": int(user_id)}).mappings().first() or {}
+    dob = who.get("dob")
     allowance = int(plan.get("free_offpeak_minutes") or 0)
     return {
         "id": int(row["id"]), "user_id": int(row["user_id"]), "plan_id": row["plan_id"], "plan": plan,
         "starts_on": row["starts_on"].isoformat(), "ends_on": row["ends_on"].isoformat(), "price": int(row["price"]),
         "free_minutes_used": int(used), "free_minutes_left": max(0, allowance - int(used)),
+        "member_code": who.get("member_code"), "dob_missing": dob is None,
+        "birthday_month": bool(dob and dob.month == on_day.month),
     }
 
 
 def member_discount(membership, console_group, gaming_net, meals_total, total_minutes, offpeak):
     """What the member saves. console_group 'pc' uses the PC % and free minutes; any other uses the console %."""
     zero = {"free_minutes": 0, "free_minutes_value": 0, "gaming_discount": 0, "food_discount": 0, "total": 0,
-            "gaming_percent": 0, "food_percent": 0}
+            "gaming_percent": 0, "food_percent": 0, "birthday": False}
     if not membership:
         return zero
     plan = membership["plan"]
@@ -156,12 +167,15 @@ def member_discount(membership, console_group, gaming_net, meals_total, total_mi
     free_value = rupees(gaming_net * free / Decimal(total_minutes)) if free and total_minutes else 0
     free_value = min(free_value, rupees(gaming_net))
     gaming_percent = int(plan.get("pc_discount_percent" if is_pc else "console_discount_percent") or 0)
+    birthday_percent = int(plan.get("birthday_discount_percent") or 0) if membership.get("birthday_month") else 0
+    birthday = birthday_percent > gaming_percent
+    gaming_percent = max(gaming_percent, birthday_percent)
     gaming = rupees(max(gaming_net - free_value, Decimal(0)) * gaming_percent / 100)
     food_percent = int(plan.get("food_discount_percent") or 0)
     food = rupees(meals_total * food_percent / 100)
     return {"free_minutes": free, "free_minutes_value": free_value,
             "gaming_discount": gaming, "food_discount": food, "total": free_value + gaming + food,
-            "gaming_percent": gaming_percent, "food_percent": food_percent}
+            "gaming_percent": gaming_percent, "food_percent": food_percent, "birthday": birthday and gaming > 0}
 
 
 def record_free_minutes(membership, booking_id, minutes, amount):
@@ -175,7 +189,8 @@ def public_plan(row):
     return {
         "id": int(row["id"]), "name": row["name"], "price": int(row["price"]), "duration_days": int(row["duration_days"]),
         "pc_discount_percent": int(row["pc_discount_percent"]), "console_discount_percent": int(row["console_discount_percent"]),
-        "food_discount_percent": int(row["food_discount_percent"]), "free_offpeak_minutes": int(row["free_offpeak_minutes"]),
+        "food_discount_percent": int(row["food_discount_percent"]),
+        "birthday_discount_percent": int(row["birthday_discount_percent"]), "free_offpeak_minutes": int(row["free_offpeak_minutes"]),
         "perks": list(row["perks"] or []), "is_featured": bool(row["is_featured"]), "is_active": bool(row["is_active"]),
         "archived": bool(row["archived"]), "sort_order": int(row["sort_order"]), "revision": int(row["revision"]),
     }

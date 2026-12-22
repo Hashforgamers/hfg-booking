@@ -104,7 +104,7 @@ def test_plan_validation(monkeypatch, bad):
 SCHEMA = '''
 CREATE TABLE vendors(id integer primary key, cafe_name text);
 CREATE TABLE users(id integer primary key, name text, dob date);
-CREATE TABLE contact_info(id serial primary key, phone text, parent_id integer, parent_type text);
+CREATE TABLE contact_info(id serial primary key, phone text, email text, parent_id integer, parent_type text);
 CREATE TABLE available_games(id integer primary key, vendor_id integer, game_name text);
 CREATE TABLE bookings(id integer primary key, status text);
 CREATE TABLE vendor_tax_profiles(id serial primary key, vendor_id integer, gst_registered boolean, gst_enabled boolean,
@@ -125,7 +125,7 @@ CREATE TABLE transactions(
  igst_amount float NOT NULL DEFAULT 0, total_with_tax float NOT NULL DEFAULT 0, reference_id varchar(100),
  created_at timestamp, updated_at timestamp);
 INSERT INTO vendors VALUES (1,'EPlayy'),(2,'Other');
-INSERT INTO users VALUES (5,'Ravi', '2000-12-03'),(6,'Meera', NULL);
+INSERT INTO users VALUES (5,'Ravi', '2000-12-03'),(6,'Meera', NULL),(7,'Kid', NULL);
 INSERT INTO contact_info(phone,parent_id,parent_type) VALUES ('9876543210',5,'user'),('9123456780',6,'user');
 INSERT INTO available_games VALUES (10,1,'PC'),(11,1,'PS5'),(20,2,'PC');
 INSERT INTO extra_service_categories VALUES (1,1,'Drinks',true);
@@ -166,7 +166,7 @@ def env(monkeypatch):
     booking = types.ModuleType('controllers.booking_controller')
     booking._resolve_console_group = lambda name, vendor_id=None: 'pc' if 'pc' in name.lower() else 'ps'
     monkeypatch.setitem(sys.modules, 'controllers.booking_controller', booking)
-    for name in ('services.memberships', 'controllers.memberships', 'controllers.desk_meal_sale'):
+    for name in ('services.memberships', 'services.member_profiles', 'services.walkin_contact', 'controllers.memberships', 'controllers.desk_meal_sale'):
         monkeypatch.delitem(sys.modules, name, raising=False)
     controller = importlib.import_module('controllers.memberships')
     meals = importlib.import_module('controllers.desk_meal_sale')
@@ -178,6 +178,8 @@ def env(monkeypatch):
         db.session.execute(text(SCHEMA))
         db.session.execute(text((ROOT / 'sql/20261221_desk_meal_sales.sql').read_text()))
         db.session.execute(text((ROOT / 'sql/20261222_memberships.sql').read_text()))
+        for _ in range(2):  # repeatable
+            db.session.execute(text((ROOT / 'sql/20261223_membership_customers.sql').read_text()))
         db.session.commit()
     yield SimpleNamespace(app=app, db=db, client=app.test_client(), controller=controller)
     with app.app_context():
@@ -322,6 +324,135 @@ def test_food_sale_gives_member_food_discount_only_when_asked(env):
     assert stranger['total'] == 100
 
 
+# ---------- member details, Member ID, birthday month and email ----------
+
+@pytest.fixture
+def mails(env, monkeypatch):
+    sent = []
+    mod = types.ModuleType('services.hash_mail')
+    mod.send_template = lambda key, to, ctx, **kw: sent.append((key, to, ctx)) or True
+    monkeypatch.setitem(sys.modules, 'services.hash_mail', mod)
+    return sent
+
+
+def test_membership_needs_a_birth_date_and_a_phone(env, mails):
+    plan = make_plan(env)
+    no_dob = sell(env, plan['id'], user_id=6)
+    assert no_dob.status_code == 400 and 'date of birth' in no_dob.json['error']
+    no_phone = sell(env, plan['id'], user_id=7, customer={'dob': '2012-05-01'})
+    assert no_phone.status_code == 400 and 'phone' in no_phone.json['error']
+    for bad in ({'dob': '2999-01-01'}, {'dob': '01/05/2000'}, {'dob': '1800-01-01'}, {'dob': '2000-05-01', 'email': 'x'},
+                {'dob': '2000-05-01', 'phone': '123'}):
+        assert sell(env, plan['id'], user_id=6, customer=bad).status_code == 400, bad
+    assert rows(env, 'SELECT id FROM transactions') == [] and rows(env, 'SELECT * FROM cafe_member_profiles') == []
+    assert sell(env, plan['id'], user_id=7, customer={'dob': '2012-05-01', 'phone': '+91 98220 11223'}).status_code == 201
+    assert rows(env, 'SELECT dob FROM users WHERE id=7') == [{'dob': None}]  # the Hash account is not edited
+
+
+def test_member_id_finds_the_member_and_survives_renewal(env, mails):
+    plan = make_plan(env)
+    code = sell(env, plan['id'], user_id=6, customer={'dob': '1999-05-01'}).json['membership']['member_code']
+    assert code.startswith('HM-') and len(code) == 9
+    assert sell(env, plan['id'], user_id=6).json['membership']['member_code'] == code
+    for typed in (code, code.lower(), code[3:]):
+        found = call(env, 'get', f'/memberships/lookup?code={typed}').json
+        assert found['user_id'] == 6 and found['membership']['member_code'] == code
+    assert call(env, 'get', f'/memberships/lookup?code={code}', vendor=2).json['membership'] is None
+
+
+def test_phone_taken_at_the_desk_finds_the_member(env, mails):
+    plan = make_plan(env)
+    sell(env, plan['id'], user_id=7, customer={'dob': '2012-05-01', 'phone': '9822011223'})
+    assert call(env, 'get', '/memberships/lookup?phone=9822011223').json['user_id'] == 7
+    sale = call(env, 'post', '/meal-sales', items=[{'menu_item_id': 11, 'quantity': 1}], mode_of_payment='cash',
+                customer_phone='9822011223', apply_membership=True, idempotency_key=uuid.uuid4().hex).json['sale']
+    assert sale['total'] == 90
+
+
+def test_member_card_is_emailed_once_and_can_be_sent_again(env, mails):
+    plan = make_plan(env, birthday_discount_percent=20)
+    body = dict(user_id=6, customer={'dob': '1999-05-01', 'email': 'Meera@Example.com'})
+    res = sell(env, plan['id'], key='mail-key-1', **body)
+    assert res.json['email_to'] == 'meera@example.com'
+    sell(env, plan['id'], key='mail-key-1', **body)
+    [(key, to, ctx)] = mails
+    assert key == 'gamer.membership_card' and to == ['meera@example.com']
+    assert ctx['member_code'] == res.json['membership']['member_code'] and ctx['cafe_name'] == 'EPlayy'
+    assert ctx['benefits'] == ['10% off gaming', '10% off food and drinks', '30 free off-peak PC minutes',
+                               '20% off gaming in your birthday month', 'Priority room booking']
+    assert call(env, 'post', f"/memberships/{res.json['membership']['id']}/email").status_code == 200 and len(mails) == 2
+    assert call(env, 'post', f"/memberships/{res.json['membership']['id']}/email", vendor=2).status_code == 409
+
+
+def test_no_email_is_not_a_problem(env, mails):
+    res = sell(env, make_plan(env)['id'])
+    assert res.status_code == 201 and res.json['email_to'] is None and mails == []
+
+
+def test_a_broken_mailer_never_fails_the_sale(env, monkeypatch):
+    mod = types.ModuleType('services.hash_mail')
+    def boom(*a, **k): raise RuntimeError('smtp down')
+    mod.send_template = boom
+    monkeypatch.setitem(sys.modules, 'services.hash_mail', mod)
+    res = sell(env, make_plan(env)['id'], customer={'email': 'a@b.co'})
+    assert res.status_code == 201 and res.json['email_to'] is None
+    assert len(rows(env, 'SELECT id FROM gamer_memberships')) == 1
+
+
+def test_other_cafes_details_are_not_shown_before_a_sale(env, mails):
+    sell(env, make_plan(env)['id'], user_id=6, customer={'dob': '1999-05-01', 'email': 'm@x.in'})
+    mine = call(env, 'get', '/memberships/customer?user_id=6').json
+    assert mine['customer']['dob'] == '1999-05-01' and mine['customer']['email'] == 'm@x.in' and mine['renewal_starts']
+    other = call(env, 'get', '/memberships/customer?user_id=6', vendor=2).json
+    assert other['customer']['dob'] is None and not other['customer']['has_dob'] and other['membership'] is None
+    account = call(env, 'get', '/memberships/customer?user_id=5', vendor=2).json['customer']
+    assert account['has_dob'] and account['dob'] is None and account['phone'] is None
+
+
+def quote_pc(env, user_id, day):
+    return call(env, 'post', '/memberships/quote', user_id=user_id, game_id=10, gaming_net=200, meals_total=100,
+                spans=[{'start': f'{day}T18:00:00', 'end': f'{day}T20:00:00'}]).json
+
+
+def test_birthday_month_percent_comes_off_gaming_by_itself(env, mails):
+    today = date.today()
+    plan = make_plan(env, birthday_discount_percent=25)
+    sell(env, plan['id'], user_id=6, customer={'dob': f'1999-{today.month:02d}-01'})
+    q = quote_pc(env, 6, today.isoformat())
+    assert q['membership']['birthday_month'] and q['discount']['birthday']
+    assert (q['discount']['gaming_percent'], q['discount']['gaming_discount'], q['discount']['food_discount']) == (25, 50, 10)
+    other_month = today.month % 12 + 1
+    call(env, 'put', '/members/6/details', dob=f'1999-{other_month:02d}-01')
+    q = quote_pc(env, 6, today.isoformat())
+    assert not q['discount']['birthday'] and q['discount']['gaming_discount'] == 20
+
+
+def test_birthday_percent_below_the_plan_percent_never_costs_the_member(monkeypatch):
+    m = load_service(monkeypatch)
+    who = {**member({**PRO, 'birthday_discount_percent': 5}, left=0), 'birthday_month': True}
+    d = m.member_discount(who, 'pc', 200, 0, 60, 0)
+    assert d['gaming_discount'] == 20 and d['birthday'] is False
+
+
+def test_member_sold_before_this_change_gets_an_id_the_offer_and_a_reminder(env, mails):
+    plan = make_plan(env, birthday_discount_percent=30)
+    sell(env, plan['id'], user_id=6, customer={'dob': '1999-05-01'})
+    with env.app.app_context():  # what an older sale looks like
+        env.db.session.execute(text("DELETE FROM cafe_member_profiles"))
+        env.db.session.execute(text("UPDATE gamer_memberships SET plan = plan - 'birthday_discount_percent'"))
+        env.db.session.execute(text((ROOT / 'sql/20261223_membership_customers.sql').read_text()))
+        env.db.session.commit()
+    [row] = call(env, 'get', '/members').json['members']
+    assert row['member_code'].startswith('HM-') and row['birthday'] is None
+    found = call(env, 'get', f"/memberships/lookup?code={row['member_code']}").json['membership']
+    assert found['dob_missing'] and found['plan']['birthday_discount_percent'] == 30
+    today = date.today()
+    saved = call(env, 'put', '/members/6/details', dob=f'1999-{today.month:02d}-01')
+    assert saved.json['member_code'] == row['member_code']
+    assert quote_pc(env, 6, today.isoformat())['discount']['gaming_percent'] == 30
+    assert call(env, 'put', '/members/5/details', dob='1999-01-01').status_code == 404
+
+
 # ---------- passes sold at the counter (real pass ORM models) ----------
 
 @pytest.fixture
@@ -388,7 +519,7 @@ def pass_env(monkeypatch):
     monkeypatch.setitem(sys.modules, 'services.vendor_access', access)
     guard = types.ModuleType('services.cash_shift_guard'); guard.cash_shift_block = lambda v, mode: None
     monkeypatch.setitem(sys.modules, 'services.cash_shift_guard', guard)
-    for name in ('services.memberships', 'controllers.memberships', 'controllers.desk_meal_sale'):
+    for name in ('services.memberships', 'services.member_profiles', 'services.walkin_contact', 'controllers.memberships', 'controllers.desk_meal_sale'):
         monkeypatch.delitem(sys.modules, name, raising=False)
     controller = importlib.import_module('controllers.memberships')
     app.register_blueprint(controller.memberships, url_prefix='/api')
@@ -396,9 +527,12 @@ def pass_env(monkeypatch):
         with db.engine.begin() as conn:
             conn.execute(text(f'CREATE SCHEMA {schema}'))
         db.create_all()
-        db.session.execute(text('CREATE TABLE contact_info(id serial primary key, phone text, parent_id integer, parent_type text)'))
+        db.session.execute(text('CREATE TABLE contact_info(id serial primary key, phone text, email text, parent_id integer, parent_type text)'))
         db.session.execute(text('''CREATE TABLE vendor_tax_profiles(id serial primary key, vendor_id integer, gst_registered boolean,
             gst_enabled boolean, gst_rate float, tax_inclusive boolean, state_code text, place_of_supply_state_code text)'''))
+        db.session.commit()
+        db.session.execute(text((ROOT / 'sql/20261222_memberships.sql').read_text()))
+        db.session.execute(text((ROOT / 'sql/20261223_membership_customers.sql').read_text()))
         db.session.add_all([User(id=5, name='Ravi'), Vendor(id=1), Vendor(id=2)])
         db.session.flush()
         db.session.add_all([
@@ -438,3 +572,12 @@ def test_counter_pass_sale_gives_the_hours_and_records_payment(pass_env):
 def test_counter_pass_sale_checks(pass_env, body, status):
     assert sell_pass(pass_env, **body).status_code == status
     assert rows(pass_env, 'SELECT id FROM transactions') == []
+
+
+def test_todays_desk_sales_lists_passes_for_this_cafe(pass_env):
+    sell_pass(pass_env, customer={'dob': '2001-02-03'})
+    [sale] = pass_env.client.get('/api/vendor/1/desk-pass-sales').json['sales']
+    assert (sale['kind'], sale['item_name'], sale['collect'], sale['customer_name']) == ('pass', 'PC 5 hours', 450, 'Ravi')
+    assert pass_env.client.get('/api/vendor/2/desk-pass-sales').json['sales'] == []
+    [saved] = rows(pass_env, 'SELECT dob, member_code FROM cafe_member_profiles')
+    assert str(saved['dob']) == '2001-02-03' and saved['member_code'] is None
