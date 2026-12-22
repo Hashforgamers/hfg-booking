@@ -17,14 +17,16 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from db.extensions import db
 from services.memberships import (MembershipError, active_membership, get_settings, member_discount,
                                   offpeak_minutes, plan_snapshot, public_plan, validate_plan, validate_settings)
+from services.member_profiles import clean_details, find_customer, profile, save_details
 from services.vendor_access import require_vendor_permission
+from services.walkin_contact import public_email, public_phone
 
 memberships = Blueprint("memberships", __name__)
 
 PAYMENT_MODES = {"cash": "cash", "upi": "upi", "card": "card"}
 IST = timezone(timedelta(hours=5, minutes=30))
 PLAN_COLUMNS = """id, name, price, duration_days, pc_discount_percent, console_discount_percent,
-    food_discount_percent, free_offpeak_minutes, perks, is_featured, is_active, archived, sort_order, revision"""
+    food_discount_percent, birthday_discount_percent, free_offpeak_minutes, perks, is_featured, is_active, archived, sort_order, revision"""
 
 
 @memberships.after_request
@@ -43,8 +45,8 @@ def membership_error(error):
 def database_error(error):
     db.session.rollback()
     current_app.logger.exception("Membership database request failed")
-    if getattr(getattr(error, "orig", None), "pgcode", None) == "42P01":
-        return jsonify(success=False, error="Memberships need the latest booking database migration (20261222_memberships.sql)."), 503
+    if getattr(getattr(error, "orig", None), "pgcode", None) in ("42P01", "42703"):
+        return jsonify(success=False, error="Memberships need the latest booking database migrations (20261222_memberships.sql, then 20261223_membership_customers.sql)."), 503
     return jsonify(success=False, error="Could not save. Nothing was charged. Please retry."), 503
 
 
@@ -91,9 +93,9 @@ def create_plan(vendor_id):
     if count >= 20:
         raise MembershipError("A cafe can have up to 20 plans. Archive one first.")
     row = db.session.execute(text("""INSERT INTO membership_plans(vendor_id, name, price, duration_days,
-        pc_discount_percent, console_discount_percent, food_discount_percent, free_offpeak_minutes, perks,
-        is_featured, sort_order) VALUES (:v, :name, :price, :duration_days, :pc_discount_percent,
-        :console_discount_percent, :food_discount_percent, :free_offpeak_minutes, CAST(:perks AS jsonb),
+        pc_discount_percent, console_discount_percent, food_discount_percent, birthday_discount_percent,
+        free_offpeak_minutes, perks, is_featured, sort_order) VALUES (:v, :name, :price, :duration_days, :pc_discount_percent,
+        :console_discount_percent, :food_discount_percent, :birthday_discount_percent, :free_offpeak_minutes, CAST(:perks AS jsonb),
         :is_featured, :sort) RETURNING id"""), {**plan, "v": vendor_id, "perks": json.dumps(plan["perks"]),
                                                 "sort": int(count)}).scalar()
     db.session.commit()
@@ -110,7 +112,7 @@ def update_plan(vendor_id, plan_id):
         raise MembershipError("Someone else changed this plan. Reload it before saving.", 409)
     db.session.execute(text("""UPDATE membership_plans SET name=:name, price=:price, duration_days=:duration_days,
         pc_discount_percent=:pc_discount_percent, console_discount_percent=:console_discount_percent,
-        food_discount_percent=:food_discount_percent, free_offpeak_minutes=:free_offpeak_minutes,
+        food_discount_percent=:food_discount_percent, birthday_discount_percent=:birthday_discount_percent, free_offpeak_minutes=:free_offpeak_minutes,
         perks=CAST(:perks AS jsonb), is_featured=:is_featured, revision=revision+1, updated_at=now()
         WHERE vendor_id=:v AND id=:id"""), {**plan, "v": vendor_id, "id": plan_id, "perks": json.dumps(plan["perks"])})
     db.session.commit()
@@ -149,45 +151,69 @@ def save_settings(vendor_id):
 
 # ---------- members ----------
 
-def _customer(user_id):
+def _customer(vendor_id, user_id):
     try:
         user_id = int(user_id)
     except (TypeError, ValueError):
         raise MembershipError("Choose a customer first.")
-    row = db.session.execute(text("""SELECT u.id, u.name, u.dob,
-        (SELECT phone FROM contact_info c WHERE c.parent_type='user' AND c.parent_id=u.id ORDER BY c.id LIMIT 1) AS phone
-        FROM users u WHERE u.id=:u"""), {"u": user_id}).mappings().first()
-    if not row:
+    customer = profile(vendor_id, user_id)
+    if not customer:
         raise MembershipError("Customer not found. Search again.", 404)
-    return row
-
-
-def _user_by_phone(phone):
-    import re
-    digits = re.sub(r"\D", "", str(phone or ""))[-10:]
-    if len(digits) != 10:
-        return None
-    return db.session.execute(text("""SELECT parent_id FROM contact_info
-        WHERE parent_type='user' AND right(regexp_replace(COALESCE(phone,''), '\\D', '', 'g'), 10)=:d
-        ORDER BY parent_id LIMIT 1"""), {"d": digits}).scalar()
+    return customer
 
 
 def member_view(vendor_id, user_id, on_day=None):
     membership = active_membership(vendor_id, user_id, on_day or today_ist())
     if not membership:
         return None
-    customer = _customer(user_id)
-    dob = customer["dob"]
+    customer = _customer(vendor_id, user_id)
     membership["customer_name"] = customer["name"]
     membership["customer_phone"] = customer["phone"]
-    membership["birthday_month"] = bool(dob and dob.month == (on_day or today_ist()).month)
     return membership
+
+
+@memberships.get("/vendor/<int:vendor_id>/memberships/customer")
+@require_vendor_permission("booking.manage", "passes.manage")
+def sale_customer(vendor_id):
+    """What the desk still has to ask this customer before selling. Values the cafe did not enter
+    itself are only reported as present, so one cafe can't read a gamer's private details."""
+    customer = _customer(vendor_id, request.args.get("user_id"))
+    last = _last_day(vendor_id, customer["id"])
+    current = member_view(vendor_id, customer["id"])
+    saved = customer["cafe"]
+    return jsonify(success=True, customer={
+        "id": customer["id"], "name": customer["name"], "member_code": customer["member_code"],
+        "has_dob": bool(customer["dob"]), "has_phone": bool(customer["phone"]), "has_email": bool(customer["email"]),
+        "dob": saved["dob"].isoformat() if saved["dob"] else None, "phone": saved["phone"], "email": saved["email"],
+    }, membership=current, renewal_starts=(last + timedelta(days=1)).isoformat() if last else None)
+
+
+def _last_day(vendor_id, user_id):
+    return db.session.execute(text("""SELECT max(ends_on) FROM gamer_memberships WHERE vendor_id=:v AND user_id=:u
+        AND status='active' AND ends_on >= :d"""), {"v": vendor_id, "u": int(user_id), "d": today_ist()}).scalar()
+
+
+@memberships.put("/vendor/<int:vendor_id>/members/<int:user_id>/details")
+@require_vendor_permission("booking.manage", "passes.manage")
+def update_member_details(vendor_id, user_id):
+    """Add a member's missing birth date, phone or email (e.g. sold before these were asked)."""
+    if not db.session.execute(text("SELECT 1 FROM gamer_memberships WHERE vendor_id=:v AND user_id=:u LIMIT 1"),
+                              {"v": vendor_id, "u": user_id}).scalar():
+        raise MembershipError("This customer is not a member here.", 404)
+    details = clean_details(_body(), today_ist())
+    if not details:
+        raise MembershipError("Enter a date of birth, phone or email.")
+    save_details(vendor_id, user_id, details, issue_code=True)
+    db.session.commit()
+    return jsonify(success=True, member_code=_customer(vendor_id, user_id)["member_code"])
 
 
 @memberships.get("/vendor/<int:vendor_id>/memberships/lookup")
 @require_vendor_permission("booking.manage", "passes.manage")
 def lookup(vendor_id):
-    user_id = request.args.get("user_id", type=int) or _user_by_phone(request.args.get("phone"))
+    # "code" takes a Member ID; "phone" takes a phone number or a Member ID.
+    typed = request.args.get("code") or request.args.get("phone")
+    user_id = request.args.get("user_id", type=int) or find_customer(vendor_id, typed)
     on_day = request.args.get("date")
     try:
         on_day = datetime.strptime(on_day, "%Y-%m-%d").date() if on_day else today_ist()
@@ -200,15 +226,20 @@ def lookup(vendor_id):
 @memberships.get("/vendor/<int:vendor_id>/members")
 @require_vendor_permission("passes.manage", "booking.manage")
 def list_members(vendor_id):
-    rows = db.session.execute(text("""SELECT m.id, m.user_id, m.plan, m.starts_on, m.ends_on, m.price, m.mode_of_payment,
-        m.staff_name, m.created_at, u.name AS customer_name,
-        (SELECT phone FROM contact_info c WHERE c.parent_type='user' AND c.parent_id=m.user_id ORDER BY c.id LIMIT 1) AS phone
-        FROM gamer_memberships m LEFT JOIN users u ON u.id=m.user_id
-        WHERE m.vendor_id=:v AND m.status='active' AND m.ends_on >= :d - 7
-        ORDER BY m.ends_on DESC, m.id DESC LIMIT 300"""), {"v": vendor_id, "d": today_ist()}).mappings().all()
     today = today_ist()
+    rows = db.session.execute(text("""SELECT m.id, m.user_id, m.plan, m.starts_on, m.ends_on, m.price, m.mode_of_payment,
+        m.staff_name, m.created_at, u.name AS customer_name, p.member_code, COALESCE(p.dob, u.dob) AS dob,
+        COALESCE(p.phone, c.phone) AS phone, COALESCE(p.email, c.email) AS email
+        FROM gamer_memberships m LEFT JOIN users u ON u.id=m.user_id
+        LEFT JOIN cafe_member_profiles p ON p.vendor_id=m.vendor_id AND p.user_id=m.user_id
+        LEFT JOIN LATERAL (SELECT phone, email FROM contact_info WHERE parent_type='user' AND parent_id=m.user_id ORDER BY id LIMIT 1) c ON true
+        WHERE m.vendor_id=:v AND m.status='active' AND m.ends_on >= :d
+        ORDER BY m.ends_on DESC, m.id DESC LIMIT 300"""), {"v": vendor_id, "d": today - timedelta(days=7)}).mappings().all()
     return jsonify(success=True, members=[{
-        "id": int(r["id"]), "user_id": int(r["user_id"]), "customer_name": r["customer_name"], "phone": r["phone"],
+        "id": int(r["id"]), "user_id": int(r["user_id"]), "customer_name": r["customer_name"],
+        "phone": public_phone(r["phone"]), "member_code": r["member_code"], "has_email": bool(public_email(r["email"])),
+        "birthday": {"day": r["dob"].day, "month": r["dob"].month} if r["dob"] else None,
+        "birthday_month": bool(r["dob"] and r["dob"].month == today.month),
         "plan_name": (r["plan"] or {}).get("name"), "starts_on": r["starts_on"].isoformat(), "ends_on": r["ends_on"].isoformat(),
         "price": int(r["price"]), "mode_of_payment": r["mode_of_payment"], "staff_name": r["staff_name"],
         "status": "upcoming" if r["starts_on"] > today else ("active" if r["ends_on"] >= today else "expired"),
@@ -332,11 +363,12 @@ def _collect(amount, gst):
 
 def _membership_sale(vendor_id, key):
     row = db.session.execute(text("""SELECT m.id, m.user_id, m.plan, m.starts_on, m.ends_on, m.price, m.transaction_id,
-        m.mode_of_payment, t.total_with_tax FROM gamer_memberships m JOIN transactions t ON t.id=m.transaction_id
+        m.mode_of_payment, t.total_with_tax, p.member_code FROM gamer_memberships m JOIN transactions t ON t.id=m.transaction_id
+        LEFT JOIN cafe_member_profiles p ON p.vendor_id=m.vendor_id AND p.user_id=m.user_id
         WHERE m.vendor_id=:v AND m.idempotency_key=:k"""), {"v": vendor_id, "k": key}).mappings().first()
     if not row:
         return None
-    return {"id": int(row["id"]), "user_id": int(row["user_id"]), "plan_name": row["plan"]["name"],
+    return {"id": int(row["id"]), "user_id": int(row["user_id"]), "plan_name": row["plan"]["name"], "member_code": row["member_code"],
             "starts_on": row["starts_on"].isoformat(), "ends_on": row["ends_on"].isoformat(),
             "price": int(row["price"]), "transaction_id": int(row["transaction_id"]),
             "mode_of_payment": row["mode_of_payment"],
@@ -361,15 +393,20 @@ def sell_membership(vendor_id):
     if not plan["is_active"] or plan["archived"]:
         raise MembershipError("This plan is not on sale. Enable it first.", 409)
     _expected(data, plan["price"])
-    user = _customer(data.get("user_id"))
+    user = _customer(vendor_id, data.get("user_id"))
+    details = clean_details(data.get("customer"), today_ist())
+    if not (details.get("dob") or user["dob"]):
+        raise MembershipError("Add the customer's date of birth. The birthday month offer needs it.")
+    if not (details.get("phone") or user["phone"]):
+        raise MembershipError("Add the customer's phone number. The membership is linked to it.")
     # Serialize sales for one member, so a renewal starts the day after the current plan ends.
     db.session.execute(text("SELECT pg_advisory_xact_lock(:k)"),
                        {"k": int(hashlib.sha256(f"membership:{vendor_id}:{user['id']}".encode()).hexdigest()[:15], 16)})
     today = today_ist()
-    last = db.session.execute(text("""SELECT max(ends_on) FROM gamer_memberships WHERE vendor_id=:v AND user_id=:u
-        AND status='active' AND ends_on >= :d"""), {"v": vendor_id, "u": int(user["id"]), "d": today}).scalar()
+    last = _last_day(vendor_id, user["id"])
     starts = (last + timedelta(days=1)) if last else today
     ends = starts + timedelta(days=plan["duration_days"] - 1)
+    save_details(vendor_id, user["id"], details, issue_code=True)
     tx_id, actor, gst = _sale_transaction(vendor_id, user, plan["price"], mode, "membership", f"membership:{key}")
     try:
         with db.session.begin_nested():
@@ -387,7 +424,64 @@ def sell_membership(vendor_id):
         raise
     db.session.commit()
     _emit(vendor_id, "membership_sold", tx_id, plan["price"])
-    return jsonify(success=True, membership=_membership_sale(vendor_id, key), created=True), 201
+    sale = _membership_sale(vendor_id, key)
+    return jsonify(success=True, membership=sale, created=True, email_to=_email_card(vendor_id, sale["id"])), 201
+
+
+def _benefits(plan):
+    """The plan in the words the customer reads."""
+    pc, console, food = (int(plan.get(k) or 0) for k in ("pc_discount_percent", "console_discount_percent", "food_discount_percent"))
+    out = []
+    if pc and pc == console:
+        out.append(f"{pc}% off gaming")
+    else:
+        out += [f"{pc}% off PC gaming"] if pc else []
+        out += [f"{console}% off consoles and rooms"] if console else []
+    if food:
+        out.append(f"{food}% off food and drinks")
+    if int(plan.get("free_offpeak_minutes") or 0):
+        out.append(f"{int(plan['free_offpeak_minutes'])} free off-peak PC minutes")
+    if int(plan.get("birthday_discount_percent") or 0):
+        out.append(f"{int(plan['birthday_discount_percent'])}% off gaming in your birthday month")
+    return out + [str(perk) for perk in plan.get("perks") or []]
+
+
+def _email_card(vendor_id, membership_id):
+    """Email the member their Member ID and plan. Returns the address, or None when there is none.
+    The sale is already saved, so a mail problem must never fail it."""
+    try:
+        row = db.session.execute(text("""SELECT m.user_id, m.plan, m.starts_on, m.ends_on, m.price, m.mode_of_payment,
+            t.total_with_tax, COALESCE(NULLIF(trim(to_jsonb(v)->>'display_name'), ''), v.cafe_name) AS cafe_name
+            FROM gamer_memberships m JOIN vendors v ON v.id=m.vendor_id LEFT JOIN transactions t ON t.id=m.transaction_id
+            WHERE m.vendor_id=:v AND m.id=:m"""), {"v": vendor_id, "m": int(membership_id)}).mappings().first()
+        if not row:
+            return None
+        member = profile(vendor_id, row["user_id"])
+        if not member or not member["email"]:
+            return None
+        from services.hash_mail import send_template
+        day = lambda value: f"{value.day} {value.strftime('%b %Y')}"  # noqa: E731
+        paid = max(int(row["price"]), int(round(float(row["total_with_tax"] or row["price"]))))
+        send_template("gamer.membership_card", [member["email"]], {
+            "gamer_name": member["name"] or "Gamer", "cafe_name": row["cafe_name"], "plan_name": row["plan"].get("name"),
+            "member_code": member["member_code"], "starts_on": day(row["starts_on"]), "ends_on": day(row["ends_on"]),
+            "amount_paid": f"₹{paid:,}", "payment_mode": {"upi": "UPI"}.get(row["mode_of_payment"], str(row["mode_of_payment"]).title()),
+            "benefits": _benefits(row["plan"]),
+        }, background=True)
+        return member["email"]
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("membership card email failed for vendor %s", vendor_id)
+        return None
+
+
+@memberships.post("/vendor/<int:vendor_id>/memberships/<int:membership_id>/email")
+@require_vendor_permission("booking.manage", "passes.manage")
+def email_card(vendor_id, membership_id):
+    to = _email_card(vendor_id, membership_id)
+    if not to:
+        raise MembershipError("Add the member's email first.", 409)
+    return jsonify(success=True, email_to=to)
 
 
 @memberships.post("/vendor/<int:vendor_id>/passes/sell")
@@ -402,7 +496,8 @@ def sell_pass(vendor_id):
     blocked = _cash_block(vendor_id, mode)
     if blocked:
         return blocked
-    user = _customer(data.get("user_id"))
+    user = _customer(vendor_id, data.get("user_id"))
+    details = clean_details(data.get("customer"), today_ist())
     scoped_key = f"desk:{vendor_id}:{key}"[:100]
     fingerprint = hashlib.sha256(json.dumps([data.get("cafe_pass_id"), mode, "desk"], sort_keys=True).encode()).hexdigest()
     previous = PassPurchase.query.filter_by(user_id=int(user["id"]), idempotency_key=scoped_key).first()
@@ -430,6 +525,7 @@ def sell_pass(vendor_id):
                          purchased_at=datetime.utcnow())
         db.session.add(owned)
         db.session.flush()
+    save_details(vendor_id, user["id"], details)
     tx_id, _, gst = _sale_transaction(vendor_id, user, int(price), mode, "pass_purchase", f"pass:{owned.id}")
     db.session.add(PassPurchase(user_id=int(user["id"]), idempotency_key=scoped_key, fingerprint=fingerprint,
                                 user_pass_id=owned.id, transaction_id=tx_id))
@@ -437,6 +533,26 @@ def sell_pass(vendor_id):
     _emit(vendor_id, "pass_sold", tx_id, int(price))
     return jsonify(success=True, created=True, transaction_id=tx_id, collect=_collect(int(price), gst),
                    user_pass=owned.to_dict()), 201
+
+
+@memberships.get("/vendor/<int:vendor_id>/desk-pass-sales")
+@require_vendor_permission("booking.manage", "passes.manage")
+def todays_sales(vendor_id):
+    """Passes and memberships sold at this cafe's desk today."""
+    rows = db.session.execute(text("""SELECT t.id, t.user_name, t.booking_type, t.amount, t.total_with_tax, t.mode_of_payment,
+        t.initiated_by_staff_name AS staff_name, t.created_at, COALESCE(m.plan->>'name', cp.name) AS item_name
+        FROM transactions t LEFT JOIN gamer_memberships m ON m.transaction_id=t.id
+        LEFT JOIN pass_purchases pp ON pp.transaction_id=t.id LEFT JOIN user_passes up ON up.id=pp.user_pass_id
+        LEFT JOIN cafe_passes cp ON cp.id=up.cafe_pass_id
+        WHERE t.vendor_id=:v AND t.booked_date=:d AND t.source_channel='dashboard'
+        AND t.booking_type IN ('membership', 'pass_purchase') ORDER BY t.id DESC LIMIT 100"""),
+        {"v": vendor_id, "d": today_ist()}).mappings().all()
+    return jsonify(success=True, sales=[{
+        "id": int(r["id"]), "customer_name": r["user_name"], "kind": "membership" if r["booking_type"] == "membership" else "pass",
+        "item_name": r["item_name"], "collect": max(int(r["amount"]), int(round(float(r["total_with_tax"] or r["amount"])))),
+        "mode_of_payment": r["mode_of_payment"], "staff_name": r["staff_name"],
+        "created_at": r["created_at"].replace(tzinfo=timezone.utc).isoformat() if r["created_at"] else None,
+    } for r in rows])
 
 
 def _emit(vendor_id, event, transaction_id, amount):
