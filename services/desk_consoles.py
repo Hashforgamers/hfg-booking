@@ -95,9 +95,24 @@ def blocking_start(vendor, console_id, spans, exclude_booking_ids=()):
     return min(found) if found else None
 
 
+def _has_desk_guard(table):
+    return db.session.execute(text("SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass(:table) AND tgname='desk_assignment_guard' AND tgenabled<>'D'"),dict(table=table)).first() is not None
+
+
+def ensure_desk_guard(vendor):
+    """Cafes onboarded after sql/20261110_desk_console_assignment.sql have no guard trigger on their
+    dashboard table. Install it here (the function is shared) so their linked-console bookings work."""
+    table=f"vendor_{int(vendor)}_dashboard"
+    if _has_desk_guard(table):return True
+    if not db.session.execute(text("SELECT to_regprocedure('desk_guard_assignment()')")).scalar():return False
+    if not db.session.execute(text("SELECT to_regclass(:table)"),dict(table=table)).scalar():return False
+    db.session.execute(text(f'DROP TRIGGER IF EXISTS desk_assignment_guard ON "{table}"'))
+    db.session.execute(text(f'CREATE TRIGGER desk_assignment_guard BEFORE INSERT OR UPDATE ON "{table}" FOR EACH ROW EXECUTE FUNCTION desk_guard_assignment()'))
+    return _has_desk_guard(table)
+
+
 def reserve(vendor,game,definition,spans,quantity,requested=None,exclude_booking_ids=()):
-    guard=db.session.execute(text("SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass(:table) AND tgname='desk_assignment_guard' AND tgenabled<>'D'"),dict(table=f"vendor_{int(vendor)}_dashboard")).first()
-    if not guard:raise ValueError("Apply the console-assignment migration for this cafe before booking linked consoles.")
+    if not ensure_desk_guard(vendor):raise ValueError("Apply the console-assignment migration for this cafe before booking linked consoles.")
     rows=available(vendor,game,definition,spans,lock=True,exclude_booking_ids=exclude_booking_ids)
     candidates={row['id'] for row in rows}
     ids=requested if requested else [row['id'] for row in rows[:quantity]]
