@@ -92,6 +92,8 @@ def env(monkeypatch):
     with app.app_context():
         db.session.execute(text(f'CREATE SCHEMA {schema}')); db.session.commit()
         db.session.execute(text(SCHEMA))
+        # The live table's rule about rows with no gamer.
+        db.session.execute(text((ROOT / 'sql/20261224_walkin_food_sales.sql').read_text()))
         db.session.execute(text((ROOT / 'sql/20261221_desk_meal_sales.sql').read_text()))
         migration = (ROOT / 'sql/20261221_meal_returns.sql').read_text()
         db.session.execute(text(migration))
