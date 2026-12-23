@@ -44,7 +44,7 @@ _VENDOR_PATH_RE = re.compile(r"/(?:vendors?|cafes?|cafe)/(\d+)(?=/|$)")
 # POST endpoints that only compute or read (slot grids, price quotes). The demo
 # dashboard may call them; hash-dashboard lib/demo keeps the same list.
 READ_ONLY_POST_RE = re.compile(
-    r"(?:/getSlotsBatch/vendor/\d+|/flex-booking/quote|/bookings/pricing-preview)$"
+    r"(?:/getSlotsBatch/vendor/\d+|/flex-booking/quote|/bookings/pricing-preview|/memberships/quote)$"
 )
 _VENDOR_KEYS = ("vendor_id", "vendorId", "cafe_id", "cafeId")
 
