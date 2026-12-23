@@ -292,17 +292,59 @@ def _money(value, label):
 @memberships.post("/vendor/<int:vendor_id>/memberships/quote")
 @require_vendor_permission("booking.manage")
 def quote(vendor_id):
-    """Preview of the member discount for a booking the desk is about to make."""
+    """Preview of the member discount for a booking the desk is about to make.
+
+    With ``plan_id`` it previews a membership sold together with the booking: what the plan
+    would take off this session, and what the sale collects. Nothing is saved."""
     data = _body()
     user_id = data.get("user_id")
-    if not user_id:
+    plan_id = data.get("plan_id")
+    if not user_id and not plan_id:
         return jsonify(success=True, membership=None, discount=None)
     group = console_group(vendor_id, data.get("game_id"))
-    membership, discount = quote_for(vendor_id, int(user_id), group, _spans(data.get("spans")),
-                                     _money(data.get("gaming_net"), "Gaming amount"),
-                                     _money(data.get("meals_total"), "Food amount"))
-    return jsonify(success=True, console_group=group, membership=membership,
-                   discount=discount if membership else None)
+    spans = _spans(data.get("spans"))
+    sale = new_membership = None
+    if plan_id:
+        sale, new_membership = _sale_preview(vendor_id, plan_id, user_id, data.get("dob"), min(start for start, _ in spans).date())
+    if plan_id and not new_membership:
+        discount = member_discount(None, group, 0, 0, 0, 0)  # the new plan does not cover that day
+        membership = None
+    else:
+        membership, discount = quote_for(vendor_id, int(user_id or 0), group, spans,
+                                         _money(data.get("gaming_net"), "Gaming amount"),
+                                         _money(data.get("meals_total"), "Food amount"), membership=new_membership)
+    return jsonify(success=True, console_group=group, membership=None if plan_id else membership,
+                   discount=discount if membership or plan_id else None, **({"sale": sale} if sale else {}))
+
+
+def _sale_preview(vendor_id, plan_id, user_id, dob, on_day):
+    """(what selling this plan today would record, the member it makes on ``on_day`` or None if not covered)."""
+    from controllers.desk_meal_sale import _gst
+    try:
+        plan = _plan(vendor_id, plan_id)
+    except (TypeError, ValueError):
+        raise MembershipError("Choose a plan.")
+    if not plan["is_active"] or plan["archived"]:
+        raise MembershipError("This plan is not on sale. Enable it first.", 409)
+    birth = clean_details({"dob": dob}, today_ist()).get("dob")
+    last = None
+    if user_id:
+        birth = birth or _customer(vendor_id, user_id)["dob"]
+        last = _last_day(vendor_id, user_id)
+    starts, ends = _term(plan, last)
+    sale = {"plan_id": plan["id"], "plan_name": plan["name"], "price": plan["price"],
+            "collect": _collect(plan["price"], _gst(vendor_id, plan["price"])),
+            "starts_on": starts.isoformat(), "ends_on": ends.isoformat(), "covers_session": starts <= on_day <= ends}
+    if not sale["covers_session"]:
+        return sale, None
+    return sale, {"plan": plan_snapshot(plan), "free_minutes_left": plan["free_offpeak_minutes"],
+                  "birthday_month": bool(birth and birth.month == on_day.month)}
+
+
+def _term(plan, last):
+    """First and last day of a plan sold today; a renewal follows the current plan."""
+    starts = (last + timedelta(days=1)) if last else today_ist()
+    return starts, starts + timedelta(days=plan["duration_days"] - 1)
 
 
 # ---------- counter sales ----------
@@ -402,10 +444,7 @@ def sell_membership(vendor_id):
     # Serialize sales for one member, so a renewal starts the day after the current plan ends.
     db.session.execute(text("SELECT pg_advisory_xact_lock(:k)"),
                        {"k": int(hashlib.sha256(f"membership:{vendor_id}:{user['id']}".encode()).hexdigest()[:15], 16)})
-    today = today_ist()
-    last = _last_day(vendor_id, user["id"])
-    starts = (last + timedelta(days=1)) if last else today
-    ends = starts + timedelta(days=plan["duration_days"] - 1)
+    starts, ends = _term(plan, _last_day(vendor_id, user["id"]))
     save_details(vendor_id, user["id"], details, issue_code=True)
     tx_id, actor, gst = _sale_transaction(vendor_id, user, plan["price"], mode, "membership", f"membership:{key}")
     try:

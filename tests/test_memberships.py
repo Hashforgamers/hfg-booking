@@ -294,6 +294,50 @@ def test_quote_uses_the_device_type_and_offpeak_hours(env):
                 spans=[{'start': f'{day}T11:00:00', 'end': f'{day}T12:00:00'}]).status_code == 400
 
 
+def quote_sale(env, plan_id, day=None, **body):
+    day = (day or date.today()).isoformat()
+    return call(env, 'post', '/memberships/quote', **{
+        'plan_id': plan_id, 'game_id': 10, 'gaming_net': 200, 'meals_total': 120,
+        'spans': [{'start': f'{day}T11:00:00', 'end': f'{day}T13:00:00'}], **body})
+
+
+def test_quote_previews_a_plan_bought_with_the_booking_and_matches_the_real_bill(env):
+    plan = make_plan(env)
+    call(env, 'put', '/membership-settings', offpeak_start='10:00', offpeak_end='16:00', offpeak_weekdays_only=False)
+    new = quote_sale(env, plan['id']).json  # brand new customer: no user yet
+    assert new['discount']['total'] == 77 and new['membership'] is None
+    assert new['sale']['collect'] == 499 and new['sale']['covers_session'] is True
+    preview = quote_sale(env, plan['id'], user_id=5).json['discount']
+    assert rows(env, 'SELECT id FROM gamer_memberships') == [] == rows(env, 'SELECT id FROM transactions')
+    sell(env, plan['id'])
+    assert call(env, 'post', '/memberships/quote', user_id=5, game_id=10, gaming_net=200, meals_total=120,
+                spans=[{'start': f'{date.today()}T11:00:00', 'end': f'{date.today()}T13:00:00'}]).json['discount'] == preview
+
+
+def test_sale_preview_uses_the_birth_date_being_entered_and_the_plan_dates(env):
+    plan = make_plan(env, birthday_discount_percent=30)
+    today = date.today()
+    born = quote_sale(env, plan['id'], dob=f'2000-{today.month:02d}-01', gaming_net=100, meals_total=0).json['discount']
+    assert born['birthday'] and born['gaming_percent'] == 30
+    late = quote_sale(env, plan['id'], day=today + timedelta(days=45)).json
+    assert late['sale']['covers_session'] is False and late['discount']['total'] == 0
+    sell(env, plan['id'])
+    renewal = quote_sale(env, plan['id'], user_id=5).json  # already a member: the new one starts later
+    assert renewal['sale']['covers_session'] is False
+
+
+def test_sale_preview_shows_gst_added_on_top_and_refuses_plans_not_on_sale(env):
+    plan = make_plan(env)
+    with env.app.app_context():
+        env.db.session.execute(text("INSERT INTO vendor_tax_profiles(vendor_id,gst_registered,gst_enabled,gst_rate,tax_inclusive) VALUES (1,true,true,18,false)"))
+        env.db.session.commit()
+    assert quote_sale(env, plan['id']).json['sale']['collect'] == sell(env, plan['id']).json['membership']['collect'] == 589
+    assert quote_sale(env, 'x').status_code == 400
+    assert quote_sale(env, 999).status_code == 400  # same answer as the sale itself
+    call(env, 'patch', f"/membership-plans/{plan['id']}", is_active=False, revision=1)
+    assert quote_sale(env, plan['id']).status_code == 409
+
+
 def test_free_minutes_used_by_a_cancelled_booking_come_back(env):
     plan = make_plan(env)
     sell(env, plan['id'])
