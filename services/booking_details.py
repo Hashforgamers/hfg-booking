@@ -74,7 +74,7 @@ def payment_state(transactions):
     return {"status": status, "label": label, "paid": paid, "due": due}
 
 
-def details_payload(booking, transactions, customer, meals):
+def details_payload(booking, transactions, customer, meals, players=None):
     """booking/transactions/customer/meals are plain dicts (see the route)."""
     txs = sorted(transactions, key=lambda t: str(t.get("created_at") or ""))
     first = txs[0] if txs else {}
@@ -99,5 +99,6 @@ def details_payload(booking, transactions, customer, meals):
         },
         "rate_card": squad.get("desk_profile_label") or squad.get("desk_profile") or squad.get("rate_label"),
         "meals": meals,
-        "squad_players": int(squad.get("player_count") or squad.get("playerCount") or 1),
+        "squad_players": max(int(squad.get("player_count") or squad.get("playerCount") or 1), len(players or [])),
+        "players": players or [],
     }

@@ -117,6 +117,8 @@ def create_app():
     app.register_blueprint(early_release_blueprint, url_prefix='/api')
     from controllers.booking_details_controller import booking_details_blueprint
     app.register_blueprint(booking_details_blueprint, url_prefix='/api')
+    from controllers.session_players_controller import session_players_blueprint
+    app.register_blueprint(session_players_blueprint, url_prefix='/api')
     from controllers.booking_extend_controller import booking_extend_blueprint
     app.register_blueprint(booking_extend_blueprint, url_prefix='/api')
     from controllers.booking_move_controller import booking_move_blueprint

@@ -101,10 +101,14 @@ def quote(session, vendor_id, booking, transactions, played_until=None, now=None
     span = booking_span(session, vendor_id, booking.id) if rows else None
     already = bool(details.get("played_time_billing"))
     fraction = 1.0 if (already or span is None) else played_fraction(span[0], span[1], until)
+    # Friends who joined part-way pay for the time played of what they were charged for.
+    from services.player_joins import join_windows
+    windows = {} if already else join_windows(details)
     items = []
     for tx in rows:
         booked = round(_line_total(tx), 2)
-        charge = booked if fraction >= 1.0 else price_line(tx, fraction)
+        own = played_fraction(*windows[tx.id], until) if tx.id in windows else fraction
+        charge = booked if own >= 1.0 else price_line(tx, own)
         items.append({"transaction_id": tx.id, "booked_amount": booked, "charge": round(charge, 2),
                       "unplayed_credit": round(max(booked - charge, 0.0), 2)})
     booked_seconds = int((span[1] - span[0]).total_seconds()) if span else 0
@@ -115,7 +119,7 @@ def quote(session, vendor_id, booking, transactions, played_until=None, now=None
         "slot_end": span[1].isoformat() if span else None,
         "booked_seconds": booked_seconds,
         "played_seconds": int(round(booked_seconds * fraction)),
-        "ended_early": fraction < 1.0,
+        "ended_early": fraction < 1.0 or any(i["unplayed_credit"] for i in items),
         "already_applied": already,
         "booked_amount": round(sum(i["booked_amount"] for i in items), 2),
         "charge": round(sum(i["charge"] for i in items), 2),

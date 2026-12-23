@@ -45,6 +45,18 @@ def extension_target(vendor_id, booking_id):
     return dict(row, console=console, starts=left, ends=right)
 
 
+def carried_squad(vendor_id, booking_id, players):
+    """The group playing now, for the booking that extends it."""
+    if players <= 1:
+        return {"enabled": False, "playerCount": 1, "members": []}
+    from services.desk_consoles import chain_ids
+    from services.session_players import member_rows
+    rows = [r for r in member_rows(chain_ids(vendor_id, booking_id), booking_id)
+            if int(r["member_position"]) > 1 and r["name_snapshot"]]
+    return {"enabled": True, "playerCount": players,
+            "members": [{"name": r["name_snapshot"], "phone": r["phone_snapshot"] or ""} for r in rows]}
+
+
 def clock12(value):
     return value.strftime("%I:%M %p").lstrip("0")
 
@@ -105,6 +117,7 @@ def extend_booking(vendor_id, booking_id):
         body = {"success": False, "code": error.code, "message": str(error)}
         body.update(error.details)
         return jsonify(body), error.status
+    squad = carried_squad(vendor_id, booking_id, int(quote.get("players") or 1))
     db.session.rollback()  # the quote is read-only; newBooking takes its own locks
 
     from models.user import User
@@ -126,8 +139,9 @@ def extend_booking(vendor_id, booking_id):
         "durationMinutes": minutes,
         "extendsBookingId": int(booking_id),
         "flexConsoleIds": [target["console"]],
-        "squadDetails": {"enabled": False, "playerCount": 1, "members": []},
+        "squadDetails": squad,
         "extraControllerQty": 0,
+        "carriedControllerFare": float(quote.get("extension_controller_fare") or 0.0),
         **{k: data[k] for k in PASS_THROUGH if k in data},
     }
     if payload.get("deskProfile"):
@@ -142,6 +156,12 @@ def extend_booking(vendor_id, booking_id):
         return jsonify(body), 409
     if status != 200:
         return jsonify(body), status
+    # newBooking numbers the named players 2, 3...; keep the positions and names of this session,
+    # so a player nobody named yet stays the same player.
+    from services.session_players import copy_members
+    for new_id in body.get("booking_ids") or []:
+        copy_members(vendor_id, chain_ids(vendor_id, booking_id), int(booking_id), int(new_id))
+    db.session.commit()
     body["extension"] = {
         "extends_booking_id": int(booking_id),
         "console_id": target["console"],
