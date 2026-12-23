@@ -184,6 +184,34 @@ def tag_bookings(vendor_id, booking_ids, family):
         [{**family, "b": int(b), "v": int(vendor_id)} for b in booking_ids])
 
 
+def set_for_bookings(vendor_id, booking_ids, member_id):
+    """Say at settlement whose family played, or clear it (member_id None). The caller commits."""
+    if not ready():
+        raise StaffFamilyError("Staff family sessions need the latest booking database migration (20261224_staff_family.sql).", 503)
+    try:
+        ids = sorted({int(b) for b in booking_ids})
+    except (TypeError, ValueError):
+        ids = []
+    if not ids:
+        raise StaffFamilyError("Choose the session to settle.")
+    params = {"v": int(vendor_id), "ids": ids}
+    # Locked, so two desks can't tag the same booking at once.
+    found = db.session.execute(text("""SELECT b.id FROM bookings b JOIN available_games g ON g.id=b.game_id
+        WHERE b.id=ANY(:ids) AND g.vendor_id=:v ORDER BY b.id FOR UPDATE OF b"""), params).scalars().all()
+    if len(found) != len(ids):
+        raise StaffFamilyError("Booking not found.", 404)
+    family = for_member(vendor_id, member_id) if member_id is not None else None
+    # What is already on someone's Gamer credit stays theirs: moving it here would only move the label.
+    if db.session.execute(text("""SELECT 1 FROM bookings b LEFT JOIN staff_family_bookings f ON f.booking_id=b.id
+            WHERE b.id=ANY(:ids) AND COALESCE(f.credit_user_id, b.user_id) <> COALESCE(CAST(:payer AS integer), b.user_id)
+            AND EXISTS (SELECT 1 FROM transactions t WHERE t.booking_id=b.id AND t.payment_use_case='monthly_credit')
+            LIMIT 1"""), {**params, "payer": family["credit_user_id"] if family else None}).scalar():
+        raise StaffFamilyError("Part of this session is already on Gamer credit, so who pays can't be changed.", 409)
+    db.session.execute(text("DELETE FROM staff_family_bookings WHERE vendor_id=:v AND booking_id=ANY(:ids)"), params)
+    if family:
+        tag_bookings(vendor_id, ids, family)
+
+
 def credit_note(family):
     """Shown on the employee's credit statement, after what the charge was for."""
     return f" · family: {family['member_name']} ({family['relation']})" if family else ""

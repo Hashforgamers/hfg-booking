@@ -171,3 +171,63 @@ def test_owner_credit_uses_their_gamer_profile_only_when_the_name_fits(ready, ga
         ready.db.session.commit()
     saved = add(ready, staff_id=-1, vendor=2).json['staff'][0]
     assert (saved['credit_user_id'] == 70) is matched
+
+
+@pytest.fixture
+def running(ready):
+    """Three sessions booked as normal gamers: 5 and 6 at cafe 1, 7 at cafe 2."""
+    with ready.app.app_context():
+        for sql in ("CREATE TABLE available_games(id integer primary key, vendor_id integer)",
+                    "ALTER TABLE bookings ADD COLUMN game_id integer",
+                    "CREATE TABLE transactions(id serial primary key, booking_id integer, payment_use_case text)",
+                    "INSERT INTO available_games VALUES (11,1), (12,2)",
+                    "INSERT INTO bookings(id, user_id, game_id) VALUES (5,50,11), (6,50,11), (7,50,12)"):
+            ready.db.session.execute(text(sql))
+        ready.db.session.commit()
+    return ready
+
+
+def choose(env, ids, member_id, **kwargs):
+    return call(env, 'put', '/staff-family/bookings', booking_ids=ids, member_id=member_id, **kwargs)
+
+
+def tag_of(env, booking_id):
+    return call(env, 'get', f'/bookings/{booking_id}/staff-family').json['family']
+
+
+def test_settlement_can_choose_change_and_clear_staff_family(running):
+    ravi = add(running, staff_id=1).json['member_id']
+    mina = add(running, staff_id=2, name='Mina', relation='Sister').json['member_id']
+    assert choose(running, [5, 6], ravi).json['family']['staff_name'] == 'Bharat'
+    assert [tag_of(running, b)['member_name'] for b in (5, 6)] == ['Ravi Kumar', 'Ravi Kumar']
+    assert choose(running, [5, 6], ravi).status_code == 200  # a retried click
+    assert choose(running, [5], mina).status_code == 200
+    assert (tag_of(running, 5)['staff_name'], tag_of(running, 6)['staff_name']) == ('Asha', 'Bharat')
+    assert choose(running, [5, 6], None).json['family'] is None
+    assert tag_of(running, 5) is None and tag_of(running, 6) is None
+
+
+def test_settlement_refuses_other_cafes_bad_input_and_no_permission(running):
+    ravi = add(running).json['member_id']
+    assert choose(running, [5, 7], ravi).status_code == 404 and tag_of(running, 5) is None  # all or nothing
+    assert choose(running, [7], ravi, vendor=2).status_code == 404  # cafe 1's family
+    assert choose(running, [], ravi).status_code == 400
+    assert choose(running, ['x'], ravi).status_code == 400
+    assert choose(running, [5], 999).status_code == 404
+    assert call(running, 'put', '/staff-family/bookings', booking_ids=[5]).status_code == 400
+    assert choose(running, [5], ravi, perm='dashboard.view').status_code == 403
+
+
+def test_payer_is_fixed_once_part_of_the_session_is_on_credit(running):
+    ravi = add(running, staff_id=1).json['member_id']
+    meera = add(running, staff_id=1, name='Meera', relation='Daughter').json['member_id']
+    mina = add(running, staff_id=2, name='Mina', relation='Sister').json['member_id']
+    assert choose(running, [5], mina).status_code == 200
+    with running.app.app_context():
+        running.db.session.execute(text("INSERT INTO transactions(booking_id, payment_use_case) VALUES (5,'monthly_credit'), (6,'cash')"))
+        running.db.session.commit()
+    assert choose(running, [5], ravi).status_code == 409
+    assert choose(running, [5], None).status_code == 409
+    assert tag_of(running, 5)['staff_name'] == 'Asha'
+    assert choose(running, [6], ravi).status_code == 200  # money taken at the desk doesn't fix the payer
+    assert choose(running, [6], meera).status_code == 200
