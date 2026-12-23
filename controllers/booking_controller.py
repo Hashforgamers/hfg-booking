@@ -8430,6 +8430,9 @@ def get_user_details(vendor_id):
                 # EXISTS avoids multiplying customers by their booking count.
                 from services.customer_search import search_booked_customers
                 rows = search_booked_customers(db.session, vendor_id_int, query_text, field, limit)
+                for row in rows:
+                    row["phone"] = public_phone(row["phone"])
+                    row["email"] = public_email(row["email"])
                 return jsonify(rows), 200
 
             # Non-booked-only search mode still remains vendor-scoped via known user IDs.

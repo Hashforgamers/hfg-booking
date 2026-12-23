@@ -69,6 +69,14 @@ class CustomerSearchTests(unittest.TestCase):
         for field, query in [('name', 'saved'), ('phone', '98200'), ('all', '98200')]:
             self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, query, field, 8)], [6000], (field, query))
         self.assertEqual(search_booked_customers(self.db, 8, 'saved', 'name', 8), [])
+    def test_surname_and_number_saved_with_country_code(self):
+        self.db.execute(text("INSERT INTO users VALUES (6000, 'Arun Sharma')"))
+        self.db.execute(text("INSERT INTO contact_info VALUES (6000, 'user', '+919811122233', NULL)"))
+        self.db.execute(text('INSERT INTO transactions VALUES (6000, 7, 6000)'))
+        for field, query in [('name', 'sharma'), ('all', 'Sharma'), ('phone', '98111'), ('all', '98111'), ('phone', '+9198111')]:
+            self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, query, field, 8)], [6000], (field, query))
+        self.assertEqual(search_booked_customers(self.db, 7, 'harma', 'name', 8), [])
+
 
 if __name__ == '__main__':
     unittest.main()

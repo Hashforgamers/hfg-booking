@@ -126,6 +126,14 @@ def _parse(data):
     return wanted, mode, int(discount), key, name, phone
 
 
+def _picked_user(vendor_id, value):
+    """The gamer staff picked from search, if they are one of this cafe's gamers."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 2147483647:
+        return None
+    from services.cafe_gamers import is_cafe_gamer
+    return value if is_cafe_gamer(db.session, vendor_id, value) else None
+
+
 def _find_user(phone):
     if not phone:
         return None
@@ -188,9 +196,10 @@ def create_sale(vendor_id, data):
         raise SaleError("These items have no price. Set prices in Food & Extras first.")
     if discount > subtotal:
         raise SaleError("Discount can't be more than the bill.")
-    user_id = _find_user(phone)
+    picked = _picked_user(vendor_id, data.get("customer_id"))
+    user_id = picked or _find_user(phone)
     member_discount = 0
-    if data.get("apply_membership") is True and phone:
+    if data.get("apply_membership") is True and phone and not picked:
         from services.member_profiles import find_customer
         user_id = find_customer(vendor_id, phone) or user_id
     if data.get("apply_membership") is True and user_id:
