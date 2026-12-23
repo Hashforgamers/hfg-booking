@@ -82,6 +82,8 @@ def env(monkeypatch):
     with app.app_context():
         db.session.execute(text(f'CREATE SCHEMA {schema}')); db.session.commit()
         db.session.execute(text(SCHEMA))
+        # The live table's rule about rows with no gamer.
+        db.session.execute(text((ROOT / 'sql/20261224_walkin_food_sales.sql').read_text()))
         db.session.execute(text((ROOT / 'sql/20261221_desk_meal_sales.sql').read_text()))
         db.session.commit()
     yield SimpleNamespace(app=app, db=db, client=app.test_client(), emitted=emitted)
@@ -175,6 +177,13 @@ def test_unknown_picked_gamer_never_stops_the_sale(env, customer_id):
 def test_sale_needs_no_customer_details(env):
     sale = sell(env).json['sale']
     assert (sale['customer_name'], sale['customer_phone'], sale['user_id']) == ('Walk-in customer', None, None)
+
+
+def test_only_food_sales_may_have_no_gamer(env):
+    from sqlalchemy.exc import IntegrityError
+    assert sell(env, customer_name='New face', customer_phone='9000000001').status_code == 201
+    with env.app.app_context(), pytest.raises(IntegrityError):
+        env.db.session.execute(text("UPDATE transactions SET booking_type='booking'"))
 
 
 def test_gst_exclusive_collects_tax_on_top(env):
