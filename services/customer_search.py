@@ -1,11 +1,15 @@
 """Bounded customer lookup across a cafe's complete booking history."""
 from sqlalchemy import text
 
+from services.cafe_gamers import saved_gamers_ready
+
 
 def search_booked_customers(session, vendor_id, query, field, limit):
     """Find this cafe's customers: anyone who has booked here, plus anyone
-    the cafe has opened a gamer credit account for (they may not have booked yet).
+    the cafe has opened a gamer credit account for or saved at the desk (they may not
+    have booked yet).
     """
+    saved = saved_gamers_ready(session)
     columns = {
         "name": ["lower(u.name)"],
         "phone": ["lower(c.phone)"],
@@ -27,6 +31,18 @@ def search_booked_customers(session, vendor_id, query, field, limit):
     def like_any(cols):
         return " OR ".join(f"{column} LIKE :prefix ESCAPE '!'" for column in cols)
 
+    # The phone or email the desk typed can differ from the one on the Hash account.
+    saved_selected = [f"lower(p.{key})" for key in keys if key != "name"] if saved else []
+    saved_match = f"""OR EXISTS (
+                SELECT 1 FROM cafe_member_profiles p
+                WHERE p.vendor_id = :vendor_id AND p.user_id = u.id
+                AND ({like_any(saved_selected)})
+            )""" if saved_selected else ""
+    saved_scope = """OR EXISTS (
+                SELECT 1 FROM cafe_member_profiles pa
+                WHERE pa.vendor_id = :vendor_id AND pa.user_id = u.id
+            )""" if saved else ""
+
     if prefix:
         where_search = f"""AND (
             ({like_any(selected)})
@@ -35,6 +51,7 @@ def search_booked_customers(session, vendor_id, query, field, limit):
                 WHERE m.vendor_id = :vendor_id AND m.user_id = u.id
                 AND ({like_any(credit_selected)})
             )
+            {saved_match}
         )"""
     else:
         where_search = ""
@@ -51,6 +68,7 @@ def search_booked_customers(session, vendor_id, query, field, limit):
                 SELECT 1 FROM monthly_credit_accounts ma
                 WHERE ma.vendor_id = :vendor_id AND ma.user_id = u.id
             )
+            {saved_scope}
         )
         {where_search}
         ORDER BY u.id DESC
