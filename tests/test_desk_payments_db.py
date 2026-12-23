@@ -135,6 +135,22 @@ def test_what_cannot_be_edited(desk):
     assert desk.one("SELECT actor_name FROM cafe_activity_audit WHERE action='payment.edited'") == "Asha"
 
 
+def test_walk_in_food_sale_can_be_split_but_not_discounted(desk):
+    # Production refuses a payment without a gamer unless it is an import or a food-only sale.
+    desk.run("ALTER TABLE transactions ALTER COLUMN user_id DROP NOT NULL")
+    desk.run("""ALTER TABLE transactions ADD CONSTRAINT transactions_import_player CHECK (user_id IS NOT NULL OR (booking_id IS NULL
+        AND (source_channel IS NOT DISTINCT FROM 'excel_import' OR booking_type IN ('meals_only','meal_return'))))""")
+    desk.fill("transactions", id=900, vendor_id=1, user_id=None, booking_id=None, user_name="Walk-in customer", amount=179, original_amount=179,
+              meals_amount=179, total_with_tax=179, mode_of_payment="cash", payment_use_case="cash", booking_type="meals_only",
+              settlement_status="completed", source_channel="dashboard")
+    desk.db.session.commit()
+    assert "food-only" in desk.read([900]).json["payment"]["discount_locked"]
+    assert desk.edit([900], pay(cash=170), discount=9).status_code == 409
+    done = desk.edit([900], pay(cash=100, upi=79))
+    assert done.status_code == 200, done.json
+    assert desk.rows("booking_id IS NULL") == [("cash", 100, "meals_only", "completed"), ("upi", 79, "meals_only", "completed")]
+
+
 def test_split_booking_is_refunded_the_way_it_was_paid(desk):
     bid = desk.book(10, paid=500, use="cash")
     assert desk.edit(desk.ids(bid), pay(cash=300, upi=200)).status_code == 200

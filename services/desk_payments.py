@@ -290,6 +290,9 @@ def _discount_locked(mine, others):
         return "Money was already given back on this bill, so only how it was paid can change."
     if any(str(r["booking_type"] or "").lower() == "monthly_credit_settlement" for r in mine):
         return "This paid off a credit balance, so only how it was paid can change."
+    if any(not r["booking_id"] and str(r["booking_type"] or "").lower() == "meals_only" for r in mine):
+        # The sale keeps its own total, and a walk-in has no gamer to put a discount row under.
+        return "This is a food-only sale, so only how it was paid can change."
     return None
 
 
