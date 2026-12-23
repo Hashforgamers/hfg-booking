@@ -126,16 +126,57 @@ def refund_method_for(original):
     return "cash"
 
 
-def breakdown(booked_start, booked_end, booked_seconds, ended_at, paid, pending, settings):
-    """Pure figures for the receipt. Minutes are whole: play rounds down, so unused rounds up."""
+def split_joins(lines, windows):
+    """(lines of the whole visit, [(window, its lines)]) for friends who paid only for their time left."""
+    by_window = {}
+    rest = []
+    for line in lines or []:
+        window = windows.get(line.get("id"))
+        if window:
+            by_window.setdefault(window, []).append(line)
+        else:
+            rest.append(line)
+    return rest, sorted(by_window.items())
+
+
+def _window_value(amount, start, end, ended_at):
+    """Exact value of the unused part of a join's own window."""
+    booked = int((end - start).total_seconds() // 60)
+    played = int((min(max(ended_at, start), end) - start).total_seconds() // 60)
+    if booked <= 0:
+        return Decimal("0")
+    return Decimal(str(amount)) * (booked - played) / booked
+
+
+def breakdown(booked_start, booked_end, booked_seconds, ended_at, paid, pending, settings, joins=()):
+    """Pure figures for the receipt. Minutes are whole: play rounds down, so unused rounds up.
+
+    joins: (start, end, paid, pending) of friends charged only from when they joined.
+    paid and pending are the rest of the visit's gaming.
+    """
     booked_minutes = int(round((booked_seconds or (booked_end - booked_start).total_seconds()) / 60.0))
     ended = min(max(ended_at, booked_start), booked_end)
     played_minutes = int((ended - booked_start).total_seconds() // 60)
     unused_minutes = max(0, booked_minutes - played_minutes)
     minimum = int(settings.get("min_unused_minutes", DEFAULT_MIN_UNUSED_MINUTES))
-    paid_back = unused_value(paid, booked_minutes, unused_minutes, minimum)
-    due_cut = unused_value(pending, booked_minutes, unused_minutes, minimum)
     policy = settings.get("policy", DEFAULT_POLICY)
+    if not joins:
+        paid_back = unused_value(paid, booked_minutes, unused_minutes, minimum)
+        due_cut = unused_value(pending, booked_minutes, unused_minutes, minimum)
+    else:
+        # Same rule on each join's own minutes; rounded to whole rupees once, on the sum.
+        back = unused_minutes > 0 and unused_minutes >= minimum
+        whole = Decimal(unused_minutes) / booked_minutes if back and booked_minutes else Decimal("0")
+
+        def owed(amount, index):
+            exact = Decimal(str(amount or 0)) * whole
+            if back:
+                exact += sum((_window_value(join[index], join[0], join[1], ended) for join in joins), Decimal("0"))
+            return int(exact.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+        paid_back, due_cut = owed(paid, 2), owed(pending, 3)
+        paid = round(float(paid) + sum(join[2] for join in joins), 2)
+        pending = round(float(pending) + sum(join[3] for join in joins), 2)
     if policy == "none":
         paid_back = due_cut = 0
     return {
@@ -206,10 +247,20 @@ def _chain(session, vendor_id, booking, console_id):
 
 
 def _lines(session, vendor_id, booking_ids):
-    rows = session.execute(text("""SELECT booking_type,settlement_status,amount,meals_amount,controller_amount,
+    rows = session.execute(text("""SELECT id,booking_type,settlement_status,amount,meals_amount,controller_amount,
             mode_of_payment FROM transactions WHERE booking_id = ANY(:ids) AND vendor_id=:v"""),
         {"ids": list(booking_ids), "v": int(vendor_id)}).mappings().all()
     return [dict(r) for r in rows]
+
+
+def _join_windows(session, booking_ids):
+    """Windows of friends charged only for the time left (whole-slot joins follow the visit)."""
+    from services.player_joins import REMAINING, join_windows
+    windows = {}
+    for details in session.execute(text("SELECT squad_details FROM bookings WHERE id = ANY(:ids)"),
+                                   {"ids": list(booking_ids)}).scalars():
+        windows.update(join_windows(details, REMAINING))
+    return windows
 
 
 def _recorded(session, booking_ids):
@@ -230,8 +281,12 @@ def quote(session, vendor_id, booking, console_id=None, ended_at=None, now=None)
         raise EarlyReleaseError("Play cannot end in the future")
     settings = load_settings(session, vendor_id)
     start, end, seconds, ids = _chain(session, vendor_id, booking, console_id)
-    paid, pending, method = gaming_amounts(_lines(session, vendor_id, ids))
-    figures = breakdown(start, end, seconds, ended, paid, pending, settings)
+    lines = _lines(session, vendor_id, ids)
+    _, _, method = gaming_amounts(lines)
+    rest, joined = split_joins(lines, _join_windows(session, ids))
+    paid, pending, _ = gaming_amounts(rest)
+    figures = breakdown(start, end, seconds, ended, paid, pending, settings,
+                        [(*window, *gaming_amounts(rows)[:2]) for window, rows in joined])
     return {
         "booking_id": int(booking.id),
         "booking_ids": ids,

@@ -127,6 +127,36 @@ def previous_flex_booking(vendor_id, booking_id, start):
     return dict(row, minutes=ft.minutes_between(left, right), chain=chain_ids(vendor_id, row["book_id"]))
 
 
+def extension_players(vendor_id, game, booking_id):
+    """How many play in the session being extended. PCs are extended one player at a time."""
+    from controllers.booking_controller import _requires_multi_console_units
+    details = db.session.execute(text("SELECT squad_details FROM bookings WHERE id=:b"), {"b": int(booking_id)}).scalar()
+    try:
+        players = max(1, int((details or {}).get("player_count") or 1)) if isinstance(details, dict) else 1
+    except (TypeError, ValueError):
+        players = 1
+    return 1 if players > 1 and _requires_multi_console_units(game.game_name or "", vendor_id=vendor_id) else players
+
+
+def extension_controller_fare(vendor_id, game, players, previous_minutes, minutes, desk_profile=None):
+    """What the group's extra controllers cost for the added time only. None when no price is set.
+
+    Marginal like the gaming price: a per-session controller charge was already paid.
+    """
+    if players <= 1:
+        return 0.0
+    from controllers.booking_controller import calculate_extra_controller_fare, is_controller_pricing_supported
+    if not is_controller_pricing_supported(game.game_name, vendor_id=vendor_id):
+        return 0.0
+    if desk_profile:
+        from controllers.desk_operations import get_desk_card
+        if get_desk_card(vendor_id, game.id, desk_profile)["definition"].get("controllers_included"):
+            return 0.0
+    before, after = (calculate_extra_controller_fare(vendor_id, game.id, players - 1, total)
+                     for total in (previous_minutes, previous_minutes + minutes))
+    return None if after is None else max(0.0, round(after - (before or 0.0), 2))
+
+
 def extension_grace(previous):
     """A running session (book_status current) may be extended from its booked end, overtime included."""
     return ft.EXTENSION_PAST_GRACE if previous and previous.get("book_status") == "current" else None
@@ -183,8 +213,15 @@ def build_quote(vendor_id, data, now=None):
     settings, game, start, minutes = parse_request(vendor_id, data, now)
     squad = squad_rules(vendor_id, game, *squad_request(data))
     previous = None
+    controller_fare = 0.0
     if data.get("extendsBookingId"):
         previous = previous_flex_booking(vendor_id, data["extendsBookingId"], start)
+        # The group playing now keeps playing: price the extra time for all of them.
+        players = extension_players(vendor_id, game, data["extendsBookingId"])
+        if players > squad["players"]:
+            squad = squad_rules(vendor_id, game, players, True)
+        controller_fare = extension_controller_fare(vendor_id, game, squad["players"], previous["minutes"], minutes,
+                                                    data.get("deskProfile")) or 0.0
     try:
         plan, occurrences = flex_booking.plan_window(vendor_id, game.id, start, minutes, settings, squad["units"], now,
                                                      past_grace=extension_grace(previous))
@@ -219,6 +256,8 @@ def build_quote(vendor_id, data, now=None):
         "max_minutes_available": best,
         "closes_at": ft.iso(plan.close) if plan.close else None,
         "price": price,
+        "players": squad["players"],
+        "extension_controller_fare": controller_fare,
         "extends_booking_id": previous["book_id"] if previous else None,
         "settings": settings,
     }

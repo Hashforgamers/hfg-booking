@@ -5494,7 +5494,11 @@ def new_booking(vendor_id, payload=None):
                     extra_controller_qty = required_extra_controller_qty
 
         # Recompute controller surcharge after squad normalization.
-        if is_controller_pricing_supported(available_game.game_name, vendor_id=vendor_id) and extra_controller_qty > 0:
+        if payload is not None and payload.get("carriedControllerFare") is not None:
+            # Server-built extension: the group's controllers are already paid for the time booked
+            # so far, so only what the added time costs is charged.
+            extra_controller_fare = float(payload["carriedControllerFare"])
+        elif is_controller_pricing_supported(available_game.game_name, vendor_id=vendor_id) and extra_controller_qty > 0:
             computed_controller_fare = calculate_extra_controller_fare(
                 vendor_id=vendor_id,
                 available_game_id=available_game.id,
@@ -6131,7 +6135,11 @@ def new_booking(vendor_id, payload=None):
 
         for booking in bookings:
             if squad_enabled:
-                booking.squad_details = normalized_squad_details
+                # Keep the rate the group was priced on and the extension link set above:
+                # overtime, extensions and friends who join later are priced from them.
+                kept = booking.squad_details if isinstance(booking.squad_details, dict) else {}
+                booking.squad_details = {**{k: kept[k] for k in ("desk_pricing", "extends_booking_id") if k in kept},
+                                         **normalized_squad_details}
             pricing = slot_pricing.get(int(booking.id)) or {}
             base_slot_price = float(pricing.get("base_slot_price") or 0.0)
             slot_discount = float(pricing.get("slot_discount") or 0.0)
@@ -6315,6 +6323,10 @@ def new_booking(vendor_id, payload=None):
                     if desk_console_ids:
                         for cid in desk_console_ids:
                             reserved = _reserve_specific_console(vendor_id,available_game.id,cid)
+                            if (reserved is None and flex_previous and flex_previous["book_status"] == "current"
+                                    and int(flex_previous["console_id"] or -1) == int(cid)):
+                                # Extended after its booked end: the station is busy with this same session.
+                                reserved = int(cid)
                             if reserved is None:
                                 raise ValueError("The reserved console is busy. Refresh before starting this session.")
                             reserved_console_ids.append(reserved)

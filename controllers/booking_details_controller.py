@@ -5,6 +5,7 @@ from db.extensions import db
 from models.booking import Booking
 from models.transaction import Transaction
 from services.booking_details import details_payload
+from services.session_players import session_players
 from services.vendor_access import require_vendor_permission
 
 booking_details_blueprint = Blueprint("booking_details", __name__)
@@ -36,6 +37,7 @@ def booking_details(vendor_id, booking_id):
           "created_at": _iso(t.created_at)} for t in txs],
         {"name": user.name if user else None, "phone": contact.phone if contact else None, "email": contact.email if contact else None},
         meals,
+        players=session_players(vendor_id, booking),
     )
     db.session.rollback()  # read-only
     response = jsonify(success=True, booking=payload)
