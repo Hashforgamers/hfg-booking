@@ -1,9 +1,10 @@
-"""Transactions > edit payment: see and correct how a desk payment was collected."""
+"""Transactions: correct how a desk payment was collected, or discard a whole bill (owner only)."""
 from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy.exc import SQLAlchemyError
 
 from db.extensions import db
 from services import desk_payments as payments
+from services import transaction_discard
 from services.vendor_access import require_vendor_permission
 
 desk_payments = Blueprint("desk_payments", __name__)
@@ -25,7 +26,7 @@ def refused(error):
 def database_error(error):
     db.session.rollback()
     current_app.logger.exception("Desk payment edit failed")
-    return jsonify(success=False, error="Could not save. The payment was not changed. Please retry."), 503
+    return jsonify(success=False, error="Could not save. Nothing was changed. Please retry."), 503
 
 
 def _ids(raw):
@@ -69,3 +70,43 @@ def put_payment(vendor_id):
         except Exception:
             current_app.logger.warning("desk payment edit: socket emit failed for vendor %s", vendor_id)
     return jsonify(success=True, payment=bill, changed=changed)
+
+
+def _owner():
+    """The signed-in owner. The shared cafe login is not enough: staff use it too."""
+    staff = (getattr(g, "vendor_claims", None) or {}).get("staff")
+    if not isinstance(staff, dict) or str(staff.get("role") or "").lower() != "owner":
+        raise payments.PaymentError("Only the owner can discard a transaction.", 403)
+    return {"staff_id": staff.get("id") or staff.get("staff_id") or "owner", "staff_name": staff.get("name") or "Owner"}
+
+
+@desk_payments.get("/vendor/<int:vendor_id>/desk-payments/discard")
+@require_vendor_permission("wallet.refund")
+def preview_discard(vendor_id):
+    _owner()
+    bill = transaction_discard.preview(vendor_id, _ids(str(request.args.get("ids") or "").split(",")))
+    db.session.rollback()  # read-only: free the row locks
+    return jsonify(success=True, bill=bill)
+
+
+@desk_payments.post("/vendor/<int:vendor_id>/desk-payments/discard")
+@require_vendor_permission("wallet.refund")
+def discard_transaction(vendor_id):
+    actor = _owner()
+    data = request.get_json(silent=True) or {}
+    reason = " ".join(str(data.get("reason") or "").split())[:200]
+    if len(reason) < 3:
+        raise payments.PaymentError("Say why this transaction is being discarded.")
+    try:
+        expected = int(round(float(data["expected_amount"]) * 100))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise payments.PaymentError("Refresh Transactions and try again.")
+    bill = transaction_discard.discard(vendor_id, _ids(data.get("transaction_ids") or []), reason, expected, actor)
+    db.session.commit()
+    from utils.realtime import emit_vendor_event
+    try:
+        emit_vendor_event(current_app.extensions.get("socketio"), "booking_payment_update",
+                          {"transaction_id": bill["transaction_ids"][0], "payment_use_case": "payment_discarded", "status": "discarded"}, vendor_id)
+    except Exception:
+        current_app.logger.warning("transaction discard: socket emit failed for vendor %s", vendor_id)
+    return jsonify(success=True, bill=bill)
