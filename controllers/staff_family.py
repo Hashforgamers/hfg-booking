@@ -66,3 +66,20 @@ def remove_family(vendor_id, member_id):
 @require_vendor_permission("booking.manage")
 def booking_family(vendor_id, booking_id):
     return jsonify(success=True, family=family.for_booking(vendor_id, booking_id))
+
+
+@staff_family.put("/vendor/<int:vendor_id>/bookings/<int:booking_id>/staff-family")
+@require_vendor_permission("booking.manage")
+def set_booking_family(vendor_id, booking_id):
+    """End session: bill this session to an employee's family, or back to the gamer (member_id null).
+    booking_ids: the other bookings on the same bill."""
+    data = request.get_json(silent=True) or {}
+    if "member_id" not in data:
+        raise family.StaffFamilyError("Choose a family member.")
+    try:
+        ids = [booking_id, *(int(b) for b in data.get("booking_ids") or [])]
+    except (TypeError, ValueError):
+        raise family.StaffFamilyError("Booking not found for this cafe.", 404)
+    family.set_family(vendor_id, ids, data["member_id"])
+    db.session.commit()
+    return jsonify(success=True, family=family.for_booking(vendor_id, booking_id))

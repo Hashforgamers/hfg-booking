@@ -20,7 +20,10 @@ SCHEMA = '''
 CREATE TABLE vendors(id integer primary key, owner_name text);
 CREATE TABLE users(id serial primary key, name text);
 CREATE TABLE contact_info(id serial primary key, phone text, email text, parent_id integer, parent_type text);
-CREATE TABLE bookings(id integer primary key, user_id integer);
+CREATE TABLE bookings(id integer primary key, user_id integer, game_id integer);
+CREATE TABLE available_games(id integer primary key, vendor_id integer);
+CREATE TABLE transactions(id serial primary key, booking_id integer, payment_use_case text);
+INSERT INTO available_games VALUES (1,1), (2,2);
 CREATE TABLE vendor_staff(id integer primary key, vendor_id integer, name text, phone text, email text, role text, is_active boolean DEFAULT true);
 INSERT INTO vendors VALUES (1,'bharat '), (2,'Yashh Mehrotraa');
 INSERT INTO vendor_staff VALUES (1,1,'Bharat','98765 43210',NULL,'owner',true), (2,1,'Asha',NULL,'asha@cafe.in','staff',true),
@@ -135,7 +138,7 @@ def test_booking_keeps_whose_family_it_was_after_they_are_removed(ready):
         assert ready.service.credit_note(tag) == ' · family: Ravi Kumar (Son)'
         with pytest.raises(ready.service.StaffFamilyError):
             ready.service.for_member(2, member)  # another cafe
-        ready.db.session.execute(text('INSERT INTO bookings VALUES (5, :u), (6, 50)'), {'u': tag['user_id']})
+        ready.db.session.execute(text('INSERT INTO bookings VALUES (5, :u, 1), (6, 50, 1)'), {'u': tag['user_id']})
         ready.service.tag_bookings(1, [5], tag); ready.db.session.commit()
     assert call(ready, 'delete', f'/staff-family/{member}').status_code == 403  # needs staff.manage
     assert call(ready, 'delete', f'/staff-family/{member}', vendor=2, perm='staff.manage').status_code == 404
@@ -171,3 +174,48 @@ def test_owner_credit_uses_their_gamer_profile_only_when_the_name_fits(ready, ga
         ready.db.session.commit()
     saved = add(ready, staff_id=-1, vendor=2).json['staff'][0]
     assert (saved['credit_user_id'] == 70) is matched
+
+
+@pytest.fixture
+def session(ready):
+    """A running session (7) with an earlier unpaid one (8) for gamer 50; 9 is another cafe's."""
+    with ready.app.app_context():
+        ready.db.session.execute(text('INSERT INTO bookings VALUES (7,50,1), (8,50,1), (9,50,2)')); ready.db.session.commit()
+    ready.member = add(ready, staff_id=2, name='Ravi', relation='Brother').json['member_id']
+    return ready
+
+
+def tag(env, member_id, booking=7, **body):
+    return call(env, 'put', f'/bookings/{booking}/staff-family', member_id=member_id, **body)
+
+
+def test_end_session_can_bill_the_whole_bill_to_staff_family_and_back(session):
+    done = tag(session, session.member, booking_ids=[7, 8])
+    assert done.status_code == 200
+    assert (done.json['family']['staff_name'], done.json['family']['member_name'], done.json['family']['user_id']) == ('Asha', 'Ravi', 50)
+    assert call(session, 'get', '/bookings/8/staff-family').json['family']['staff_name'] == 'Asha'
+    assert tag(session, session.member, booking_ids=[7, 8]).status_code == 200  # retry after a failed release
+    assert tag(session, None, booking_ids=[7, 8]).json['family'] is None
+    assert call(session, 'get', '/bookings/8/staff-family').json['family'] is None
+
+
+def test_end_session_tag_is_all_or_nothing_and_stays_in_the_cafe(session):
+    assert tag(session, session.member, booking_ids=[7, 9]).status_code == 404
+    assert tag(session, session.member, booking_ids=['x']).status_code == 404
+    assert tag(session, 999).status_code == 404
+    assert call(session, 'put', '/bookings/7/staff-family').status_code == 400
+    assert call(session, 'get', '/bookings/7/staff-family').json['family'] is None
+
+
+def test_a_charge_already_on_credit_keeps_its_payer(session):
+    def on_credit(booking):
+        with session.app.app_context():
+            session.db.session.execute(text("INSERT INTO transactions(booking_id, payment_use_case) VALUES (:b,'monthly_credit')"), {'b': booking})
+            session.db.session.commit()
+    on_credit(8)  # on the gamer's own credit
+    refused = tag(session, session.member, booking_ids=[7, 8])
+    assert refused.status_code == 409 and "the gamer's credit" in refused.json['message']
+    assert tag(session, session.member).status_code == 200
+    on_credit(7)  # now on Asha's
+    assert tag(session, session.member).status_code == 200
+    assert "Asha's credit" in tag(session, None).json['message']
