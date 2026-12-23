@@ -54,6 +54,14 @@ def payment_label(payment_use_case, mode_of_payment=None):
     return PAYMENT_LABELS.get(mode, mode.replace("_", " ").title() if mode else "Not recorded")
 
 
+def method_label(transactions, first):
+    """One label, or "Cash + UPI" when the first charge was paid in more than one way."""
+    split = [t for t in transactions if float(t.get("amount") or 0) > 0
+             and t.get("booking_type") == first.get("booking_type") and t.get("created_at") == first.get("created_at")]
+    labels = dict.fromkeys(payment_label(t.get("payment_use_case"), t.get("mode_of_payment")) for t in split or [first])
+    return " + ".join(labels)
+
+
 def payment_state(transactions):
     """Paid / Due / Part paid over the booking's positive transactions."""
     rows = [t for t in transactions if float(t.get("amount") or 0) > 0]
@@ -93,7 +101,7 @@ def details_payload(booking, transactions, customer, meals, players=None):
         "customer": {k: v for k, v in (customer or {}).items() if v not in (None, "", "N/A")},
         "payment": {
             "method": first.get("payment_use_case") or first.get("mode_of_payment"),
-            "method_label": payment_label(first.get("payment_use_case"), first.get("mode_of_payment")),
+            "method_label": method_label(txs, first),
             "total": total,
             **payment_state(txs),
         },
