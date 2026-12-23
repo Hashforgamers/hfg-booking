@@ -12,6 +12,8 @@ from sqlalchemy import text
 from db.extensions import db
 
 RELATIONS = ("Spouse", "Son", "Daughter", "Brother", "Sister", "Father", "Mother", "Relative", "Other")
+# The cafe's owner login has no vendor_staff row, so it gets an id no employee can have.
+OWNER_ID = -1
 
 
 class StaffFamilyError(Exception):
@@ -39,7 +41,20 @@ def _new_user(name, phone=None, email=None):
     return int(user.id)
 
 
+def _owner(vendor_id):
+    """The owner login as a payer, or None when they are also saved as an owner in Team Access."""
+    return db.session.execute(text("""SELECT :o AS id, COALESCE(NULLIF(trim(v.owner_name), ''), 'Owner') AS name,
+        'owner' AS role FROM vendors v WHERE v.id=:v AND NOT EXISTS (SELECT 1 FROM vendor_staff s WHERE s.vendor_id=v.id
+        AND s.role='owner' AND s.is_active IS TRUE AND lower(trim(s.name))=lower(trim(v.owner_name)))"""),
+        {"o": OWNER_ID, "v": vendor_id}).mappings().first()
+
+
 def _staff(vendor_id, staff_id):
+    if int(staff_id) == OWNER_ID:
+        owner = _owner(vendor_id)
+        if not owner:
+            raise StaffFamilyError("The owner is now in Team Access. Choose them there and add the family member again.", 404)
+        return owner
     row = db.session.execute(text("""SELECT id, name, role, phone, email FROM vendor_staff
         WHERE id=:s AND vendor_id=:v AND is_active IS TRUE"""), {"s": staff_id, "v": vendor_id}).mappings().first()
     if not row:
@@ -53,6 +68,18 @@ def _credit_user(vendor_id, staff):
         WHERE a.vendor_id=:v AND a.staff_id=:s"""), {"v": vendor_id, "s": staff["id"]}).scalar()
     if linked:
         return int(linked)
+    if staff["id"] == OWNER_ID:
+        # The owner login's phone and email are the cafe's, so the gamer's first name must match too.
+        found = db.session.execute(text("""SELECT u.id FROM users u
+            JOIN contact_info g ON g.parent_id=u.id AND g.parent_type='user'
+            JOIN contact_info c ON c.parent_id=:v AND c.parent_type='vendor'
+            WHERE split_part(lower(trim(u.name)), ' ', 1)=split_part(lower(:n), ' ', 1) AND (
+                (length(regexp_replace(COALESCE(c.phone,''), '\\D', '', 'g')) >= 10
+                 AND right(regexp_replace(COALESCE(g.phone,''), '\\D', '', 'g'), 10)
+                   = right(regexp_replace(c.phone, '\\D', '', 'g'), 10))
+                OR (c.email <> '' AND lower(g.email)=lower(c.email)))
+            ORDER BY u.id LIMIT 1"""), {"v": vendor_id, "n": staff["name"]}).scalar()
+        return _link(vendor_id, staff, int(found) if found else _new_user(staff["name"]))
     phone = "".join(ch for ch in str(staff["phone"] or "") if ch.isdigit())[-10:]
     email = str(staff["email"] or "").strip().lower()
     found = None
@@ -63,7 +90,10 @@ def _credit_user(vendor_id, staff):
     if not found and email:
         found = db.session.execute(text("""SELECT parent_id FROM contact_info WHERE parent_type='user'
             AND lower(email)=:e ORDER BY parent_id LIMIT 1"""), {"e": email}).scalar()
-    user_id = int(found) if found else _new_user(staff["name"], phone or None, email or None)
+    return _link(vendor_id, staff, int(found) if found else _new_user(staff["name"], phone or None, email or None))
+
+
+def _link(vendor_id, staff, user_id):
     db.session.execute(text("""INSERT INTO staff_family_accounts(vendor_id, staff_id, user_id) VALUES (:v, :s, :u)
         ON CONFLICT (vendor_id, staff_id) DO UPDATE SET user_id=excluded.user_id"""),
         {"v": vendor_id, "s": staff["id"], "u": user_id})
@@ -71,11 +101,16 @@ def _credit_user(vendor_id, staff):
 
 
 def directory(vendor_id):
-    """Active team members with their family. No phone numbers: any cashier can read this."""
+    """The owner and active team members, with their family. No phone numbers: any cashier can read this."""
     staff = db.session.execute(text("""SELECT s.id, s.name, s.role, a.user_id AS credit_user_id FROM vendor_staff s
         LEFT JOIN staff_family_accounts a ON a.vendor_id=s.vendor_id AND a.staff_id=s.id
         WHERE s.vendor_id=:v AND s.is_active IS TRUE ORDER BY (s.role='owner') DESC, lower(s.name), s.id"""),
         {"v": vendor_id}).mappings().all()
+    owner = _owner(vendor_id)
+    if owner:
+        linked = db.session.execute(text("SELECT user_id FROM staff_family_accounts WHERE vendor_id=:v AND staff_id=:o"),
+                                    {"v": vendor_id, "o": OWNER_ID}).scalar()
+        staff = [{**owner, "credit_user_id": linked}, *staff]
     family = {}
     for m in db.session.execute(text("""SELECT id, staff_id, name, relation, user_id FROM staff_family_members
             WHERE vendor_id=:v AND is_active ORDER BY lower(name)"""), {"v": vendor_id}).mappings():

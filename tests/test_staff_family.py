@@ -17,12 +17,12 @@ from sqlalchemy import text
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION = (ROOT / 'sql/20261224_staff_family.sql').read_text()
 SCHEMA = '''
-CREATE TABLE vendors(id integer primary key);
+CREATE TABLE vendors(id integer primary key, owner_name text);
 CREATE TABLE users(id serial primary key, name text);
 CREATE TABLE contact_info(id serial primary key, phone text, email text, parent_id integer, parent_type text);
 CREATE TABLE bookings(id integer primary key, user_id integer);
 CREATE TABLE vendor_staff(id integer primary key, vendor_id integer, name text, phone text, email text, role text, is_active boolean DEFAULT true);
-INSERT INTO vendors VALUES (1), (2);
+INSERT INTO vendors VALUES (1,'bharat '), (2,'Yashh Mehrotraa');
 INSERT INTO vendor_staff VALUES (1,1,'Bharat','98765 43210',NULL,'owner',true), (2,1,'Asha',NULL,'asha@cafe.in','staff',true),
  (3,1,'Left',NULL,NULL,'staff',false), (4,2,'Other',NULL,NULL,'staff',true);
 INSERT INTO users(id, name) VALUES (50,'Bharat K');
@@ -103,7 +103,7 @@ def test_directory_lists_only_this_cafes_active_team_without_contacts(ready):
     listed = call(ready, 'get')
     assert [s['name'] for s in listed.json['staff']] == ['Bharat', 'Asha']  # owner first, the one who left is gone
     assert '43210' not in listed.text and 'asha@' not in listed.text
-    assert [s['name'] for s in call(ready, 'get', vendor=2).json['staff']] == ['Other']
+    assert [s['name'] for s in call(ready, 'get', vendor=2).json['staff']] == ['Yashh Mehrotraa', 'Other']
     assert call(ready, 'get', perm='dashboard.view').status_code == 403
 
 
@@ -145,3 +145,29 @@ def test_booking_keeps_whose_family_it_was_after_they_are_removed(ready):
     assert call(ready, 'get', '/bookings/6/staff-family').json['family'] is None
     assert call(ready, 'get', '/bookings/5/staff-family', vendor=2).json['family'] is None
     assert add(ready).status_code == 201  # the same name can be added again
+
+
+def test_owner_login_without_an_employee_row_can_pay(ready):
+    """The usual cafe: Team Access lists employees only, the owner is just the login."""
+    owner = call(ready, 'get', vendor=2).json['staff'][0]
+    assert (owner['id'], owner['role']) == (-1, 'owner')
+    added = add(ready, staff_id=owner['id'], name='Meera', relation='Spouse', vendor=2)
+    assert added.status_code == 201
+    saved = added.json['staff'][0]
+    assert saved['family'][0]['name'] == 'Meera' and saved['credit_user_id'] not in (None, saved['family'][0]['user_id'])
+    with ready.app.app_context():
+        tag = ready.service.for_member(2, added.json['member_id'])
+        assert (tag['staff_id'], tag['staff_name'], tag['staff_role']) == (-1, 'Yashh Mehrotraa', 'owner')
+        assert tag['credit_user_id'] == saved['credit_user_id']
+    assert add(ready, staff_id=-1).status_code == 404  # cafe 1's owner is already in Team Access
+
+
+@pytest.mark.parametrize('gamer, matched', [('Yashh M', True), ('Walk In', False)])
+def test_owner_credit_uses_their_gamer_profile_only_when_the_name_fits(ready, gamer, matched):
+    with ready.app.app_context():
+        ready.db.session.execute(text("INSERT INTO users(id, name) VALUES (70, :n)"), {'n': gamer})
+        ready.db.session.execute(text("""INSERT INTO contact_info(phone, parent_id, parent_type)
+            VALUES ('9000000007', 70, 'user'), ('+91 90000 00007', 2, 'vendor')"""))
+        ready.db.session.commit()
+    saved = add(ready, staff_id=-1, vendor=2).json['staff'][0]
+    assert (saved['credit_user_id'] == 70) is matched
