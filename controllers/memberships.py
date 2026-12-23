@@ -16,7 +16,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from db.extensions import db
 from services.memberships import (MembershipError, active_membership, get_settings, member_discount,
-                                  offpeak_minutes, plan_snapshot, public_plan, validate_plan, validate_settings)
+                                  offpeak_minutes, plan_snapshot, public_plan, upgrade_terms, validate_plan,
+                                  validate_settings)
 from services.member_profiles import clean_details, find_customer, profile, save_details
 from services.vendor_access import require_vendor_permission
 from services.walkin_contact import public_email, public_phone
@@ -169,7 +170,44 @@ def member_view(vendor_id, user_id, on_day=None):
     customer = _customer(vendor_id, user_id)
     membership["customer_name"] = customer["name"]
     membership["customer_phone"] = customer["phone"]
+    membership["upgrades"] = _upgrades(vendor_id, membership)
     return membership
+
+
+def _upgrades(vendor_id, membership):
+    """Bigger plans on sale this member could move to today, with what each one collects."""
+    from controllers.desk_meal_sale import _gst
+    today = today_ist()
+    if not membership["starts_on"] <= today.isoformat() <= membership["ends_on"]:
+        return []
+    out = []
+    for plan in _plans(vendor_id, include_archived=False):
+        terms = upgrade_terms(membership, plan, today) if plan["is_active"] else None
+        if terms:
+            out.append({**terms, "plan_id": plan["id"], "plan_name": plan["name"], "plan_price": plan["price"],
+                        "collect": _collect(terms["price"], _gst(vendor_id, terms["price"]))})
+    return out
+
+
+def _upgrade(vendor_id, user_id, plan, upgrade_from):
+    """The member's current plan and the terms for moving to ``plan``; refuses anything that isn't an upgrade."""
+    current = active_membership(vendor_id, user_id, today_ist(), lock=True) if user_id else None
+    if not current or str(current["id"]) != str(upgrade_from):
+        raise MembershipError("This member's plan has changed. Search for them again before upgrading.", 409)
+    terms = upgrade_terms(current, plan, today_ist())
+    if not terms:
+        raise MembershipError(f"{plan['name']} is not an upgrade from {current['plan']['name']}.", 409)
+    return current, terms
+
+
+def _close_for_upgrade(vendor_id, user_id, current, new_end):
+    """End the old plan, and move renewals already paid for so they follow the new one."""
+    db.session.execute(text("UPDATE gamer_memberships SET status='upgraded' WHERE vendor_id=:v AND id=:m"),
+                       {"v": vendor_id, "m": current["id"]})
+    shift = (new_end - datetime.strptime(current["ends_on"], "%Y-%m-%d").date()).days
+    db.session.execute(text("""UPDATE gamer_memberships SET starts_on=starts_on + CAST(:n AS integer), ends_on=ends_on + CAST(:n AS integer)
+        WHERE vendor_id=:v AND user_id=:u AND status='active' AND starts_on > :d"""),
+        {"n": shift, "v": vendor_id, "u": int(user_id), "d": today_ist()})
 
 
 @memberships.get("/vendor/<int:vendor_id>/memberships/customer")
@@ -305,7 +343,8 @@ def quote(vendor_id):
     spans = _spans(data.get("spans"))
     sale = new_membership = None
     if plan_id:
-        sale, new_membership = _sale_preview(vendor_id, plan_id, user_id, data.get("dob"), min(start for start, _ in spans).date())
+        sale, new_membership = _sale_preview(vendor_id, plan_id, user_id, data.get("dob"),
+                                             min(start for start, _ in spans).date(), data.get("upgrade_from"))
     if plan_id and not new_membership:
         discount = member_discount(None, group, 0, 0, 0, 0)  # the new plan does not cover that day
         membership = None
@@ -317,7 +356,7 @@ def quote(vendor_id):
                    discount=discount if membership or plan_id else None, **({"sale": sale} if sale else {}))
 
 
-def _sale_preview(vendor_id, plan_id, user_id, dob, on_day):
+def _sale_preview(vendor_id, plan_id, user_id, dob, on_day, upgrade_from=None):
     """(what selling this plan today would record, the member it makes on ``on_day`` or None if not covered)."""
     from controllers.desk_meal_sale import _gst
     try:
@@ -331,9 +370,13 @@ def _sale_preview(vendor_id, plan_id, user_id, dob, on_day):
     if user_id:
         birth = birth or _customer(vendor_id, user_id)["dob"]
         last = _last_day(vendor_id, user_id)
+    price, terms = plan["price"], None
+    if upgrade_from:
+        _, terms = _upgrade(vendor_id, user_id, plan, upgrade_from)
+        price, last = terms["price"], None
     starts, ends = _term(plan, last)
-    sale = {"plan_id": plan["id"], "plan_name": plan["name"], "price": plan["price"],
-            "collect": _collect(plan["price"], _gst(vendor_id, plan["price"])),
+    sale = {"plan_id": plan["id"], "plan_name": plan["name"], "price": price, "upgrade": terms,
+            "collect": _collect(price, _gst(vendor_id, price)),
             "starts_on": starts.isoformat(), "ends_on": ends.isoformat(), "covers_session": starts <= on_day <= ends}
     if not sale["covers_session"]:
         return sale, None
@@ -434,7 +477,9 @@ def sell_membership(vendor_id):
         raise MembershipError("Choose a plan.")
     if not plan["is_active"] or plan["archived"]:
         raise MembershipError("This plan is not on sale. Enable it first.", 409)
-    _expected(data, plan["price"])
+    upgrade_from = data.get("upgrade_from")
+    if not upgrade_from:
+        _expected(data, plan["price"])
     user = _customer(vendor_id, data.get("user_id"))
     details = clean_details(data.get("customer"), today_ist())
     if not (details.get("dob") or user["dob"]):
@@ -444,16 +489,29 @@ def sell_membership(vendor_id):
     # Serialize sales for one member, so a renewal starts the day after the current plan ends.
     db.session.execute(text("SELECT pg_advisory_xact_lock(:k)"),
                        {"k": int(hashlib.sha256(f"membership:{vendor_id}:{user['id']}".encode()).hexdigest()[:15], 16)})
-    starts, ends = _term(plan, _last_day(vendor_id, user["id"]))
+    snapshot, price = plan_snapshot(plan), plan["price"]
+    if upgrade_from:
+        sale = _membership_sale(vendor_id, key)  # the same request may have finished while this one waited
+        if sale:
+            db.session.rollback()
+            return jsonify(success=True, membership=sale, created=False)
+        current, terms = _upgrade(vendor_id, user["id"], plan, upgrade_from)
+        _expected(data, terms["price"])
+        price = terms["price"]
+        starts, ends = _term(plan, None)
+        _close_for_upgrade(vendor_id, user["id"], current, ends)
+        snapshot["upgraded_from"] = terms
+    else:
+        starts, ends = _term(plan, _last_day(vendor_id, user["id"]))
     save_details(vendor_id, user["id"], details, issue_code=True)
-    tx_id, actor, gst = _sale_transaction(vendor_id, user, plan["price"], mode, "membership", f"membership:{key}")
+    tx_id, actor, gst = _sale_transaction(vendor_id, user, price, mode, "membership", f"membership:{key}")
     try:
         with db.session.begin_nested():
             db.session.execute(text("""INSERT INTO gamer_memberships(vendor_id, user_id, plan_id, plan, starts_on, ends_on,
                 price, transaction_id, mode_of_payment, idempotency_key, staff_id, staff_name)
                 VALUES (:v, :u, :p, CAST(:plan AS jsonb), :s, :e, :price, :tx, :mode, :key, :sid, :sname)"""), {
-                "v": vendor_id, "u": int(user["id"]), "p": plan["id"], "plan": json.dumps(plan_snapshot(plan)),
-                "s": starts, "e": ends, "price": plan["price"], "tx": tx_id, "mode": mode, "key": key,
+                "v": vendor_id, "u": int(user["id"]), "p": plan["id"], "plan": json.dumps(snapshot),
+                "s": starts, "e": ends, "price": price, "tx": tx_id, "mode": mode, "key": key,
                 "sid": actor["staff_id"], "sname": actor["staff_name"]})
     except IntegrityError:
         db.session.rollback()
@@ -462,7 +520,7 @@ def sell_membership(vendor_id):
             return jsonify(success=True, membership=sale, created=False)
         raise
     db.session.commit()
-    _emit(vendor_id, "membership_sold", tx_id, plan["price"])
+    _emit(vendor_id, "membership_sold", tx_id, price)
     sale = _membership_sale(vendor_id, key)
     return jsonify(success=True, membership=sale, created=True, email_to=_email_card(vendor_id, sale["id"])), 201
 

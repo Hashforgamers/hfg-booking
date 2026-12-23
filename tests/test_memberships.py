@@ -338,6 +338,67 @@ def test_sale_preview_shows_gst_added_on_top_and_refuses_plans_not_on_sale(env):
     assert quote_sale(env, plan['id']).status_code == 409
 
 
+def age(env, membership_id, days):
+    """Pretend the plan was sold ``days`` ago."""
+    with env.app.app_context():
+        env.db.session.execute(text('UPDATE gamer_memberships SET starts_on=starts_on-:d, ends_on=ends_on-:d WHERE id=:i'), {'d': days, 'i': membership_id})
+        env.db.session.commit()
+
+
+def upgrades(env, user_id=5):
+    return call(env, 'get', f'/memberships/customer?user_id={user_id}').json['membership']['upgrades']
+
+
+def test_upgrade_takes_off_unused_days_and_starts_the_bigger_plan_today(env):
+    basic = make_plan(env, name='Basic', price=199, pc_discount_percent=5, free_offpeak_minutes=0)
+    pro = make_plan(env)
+    old = sell(env, basic['id']).json['membership']
+    age(env, old['id'], 11)  # day 12 of 30: 19 days left with today
+    [offer] = upgrades(env)
+    assert (offer['plan_name'], offer['days_left'], offer['credit'], offer['price'], offer['collect']) == ('Pro', 19, 126, 373, 373)
+    preview = quote_sale(env, pro['id'], user_id=5, upgrade_from=old['id']).json
+    assert preview['sale']['price'] == 373 and preview['sale']['covers_session'] and preview['discount']['gaming_percent'] == 10
+    assert sell(env, pro['id'], upgrade_from=old['id'], expected_total=499).status_code == 409  # not the price shown
+    key = uuid.uuid4().hex
+    new = sell(env, pro['id'], key=key, upgrade_from=old['id'], expected_total=373)
+    assert new.status_code == 201, new.json
+    again = sell(env, pro['id'], key=key, upgrade_from=old['id'], expected_total=373)
+    assert again.json['created'] is False and again.json['membership']['id'] == new.json['membership']['id']
+    member_now = call(env, 'get', '/memberships/lookup?user_id=5').json['membership']
+    assert member_now['plan']['name'] == 'Pro' and member_now['free_minutes_left'] == 30 and member_now['upgrades'] == []
+    start = date.fromisoformat(member_now['starts_on'])
+    assert (date.fromisoformat(member_now['ends_on']) - start).days == 29
+    assert [r['status'] for r in rows(env, 'SELECT status FROM gamer_memberships ORDER BY id')] == ['upgraded', 'active']
+    assert [r['amount'] for r in rows(env, 'SELECT amount FROM transactions ORDER BY id')] == [199, 373]
+    assert len(call(env, 'get', '/members').json['members']) == 1
+    # the next step up credits Pro's full price, not only the 373 paid for it
+    make_plan(env, name='Elite', price=999)
+    assert [(o['plan_name'], o['price']) for o in upgrades(env)] == [('Elite', 500)]
+
+
+def test_upgrade_moves_a_renewal_already_paid_for(env):
+    basic, pro = make_plan(env, name='Basic', price=199), make_plan(env)
+    first = sell(env, basic['id']).json['membership']
+    age(env, first['id'], 10)
+    renewal = sell(env, basic['id']).json['membership']
+    new = sell(env, pro['id'], upgrade_from=first['id']).json['membership']
+    [moved] = rows(env, 'SELECT starts_on, ends_on FROM gamer_memberships WHERE id=:i', i=renewal['id'])
+    assert moved['starts_on'] == date.fromisoformat(new['ends_on']) + timedelta(days=1)
+    assert (moved['ends_on'] - moved['starts_on']).days == 29
+
+
+def test_only_a_bigger_plan_on_the_current_membership_is_an_upgrade(env):
+    basic, pro = make_plan(env, name='Basic', price=199), make_plan(env)
+    member_of = sell(env, pro['id']).json['membership']
+    assert upgrades(env) == []
+    assert sell(env, basic['id'], upgrade_from=member_of['id']).status_code == 409
+    assert sell(env, pro['id'], upgrade_from=member_of['id']).status_code == 409
+    assert sell(env, pro['id'], upgrade_from=999).status_code == 409
+    assert sell(env, pro['id'], user_id=6, upgrade_from=member_of['id'], customer={'dob': '2001-01-01'}).status_code == 409
+    assert len(rows(env, 'SELECT id FROM transactions')) == 1
+    assert rows(env, "SELECT id FROM gamer_memberships WHERE status='upgraded'") == []
+
+
 def test_free_minutes_used_by_a_cancelled_booking_come_back(env):
     plan = make_plan(env)
     sell(env, plan['id'])
