@@ -5190,6 +5190,22 @@ def new_booking(vendor_id, payload=None):
         is_rapid_booking = data.get("isRapidBooking")
         booking_type = data.get("bookingType") or "direct"
         user_id = data.get("userId")
+        # Family of the owner or staff: they play, that employee pays. An extension stays theirs.
+        from services import staff_family as staff_family_service
+        staff_family = None
+        try:
+            if data.get("staffFamilyMemberId") is not None:
+                staff_family = staff_family_service.for_member(vendor_id, data["staffFamilyMemberId"])
+            elif data.get("extendsBookingId"):
+                previous = staff_family_service.for_booking(vendor_id, data["extendsBookingId"])
+                # Only when the same person keeps playing, not a new customer on that station.
+                if previous and (int(user_id) == previous["user_id"] if user_id else name == previous["member_name"]):
+                    staff_family = previous
+        except staff_family_service.StaffFamilyError as error:
+            db.session.rollback()
+            return jsonify(success=False, message=str(error)), error.status
+        if staff_family:
+            user_id, name, phone, email = staff_family["user_id"], staff_family["member_name"], "", ""
         # Only a discount staff typed. The server never adds a time-based waive-off
         # (a session's price covers exactly its own minutes), and it cannot be negative.
         waive_off_total = max(0.0, float(data.get("waiveOffAmount", 0.0) or 0.0))
@@ -5249,6 +5265,8 @@ def new_booking(vendor_id, payload=None):
         email_visible = bool(field_config.get("email", {}).get("visible", True))
         phone_required = bool(field_config.get("phone", {}).get("required", True))
         email_required = bool(field_config.get("email", {}).get("required", False))
+        if staff_family:
+            phone_required = email_required = False  # the employee is the contact
 
         if not phone_visible:
             phone = ""
@@ -5819,6 +5837,8 @@ def new_booking(vendor_id, payload=None):
             booking.updated_at = datetime.utcnow()
 
         db.session.flush()
+        if staff_family:
+            staff_family_service.tag_bookings(vendor_id, [b.id for b in bookings], staff_family)
 
         # Create transaction entries
         transactions = []
@@ -6086,13 +6106,14 @@ def new_booking(vendor_id, payload=None):
         if payment_use_case == "monthly_credit":
             credit_account = MonthlyCreditAccount.query.filter_by(
                 vendor_id=vendor_id,
-                user_id=user.id,
+                user_id=staff_family["credit_user_id"] if staff_family else user.id,
                 is_active=True
             ).with_for_update().first()
             if not credit_account:
                 return jsonify({
                     "success": False,
-                    "message": "Monthly credit account not configured for this customer."
+                    "message": f"{staff_family['staff_name']} has no active credit account. Open one first, or collect the payment now."
+                    if staff_family else "Monthly credit account not configured for this customer."
                 }), 400
             projected_credit_charge = 0.0
             for booking in bookings:
@@ -6182,7 +6203,7 @@ def new_booking(vendor_id, payload=None):
                         transaction_id=transaction.id,
                         entry_type="charge",
                         amount=final_amount,
-                        description=f"Booking charge #{booking.id}",
+                        description=f"Booking charge #{booking.id}{staff_family_service.credit_note(staff_family)}",
                         booked_date=booked_date_obj,
                         due_date=due_date,
                         source_channel=actor["source_channel"],
@@ -6249,7 +6270,7 @@ def new_booking(vendor_id, payload=None):
                         transaction_id=controller_transaction.id,
                         entry_type="charge",
                         amount=extra_controller_fare,
-                        description=f"Extra controller charge #{bookings[0].id}",
+                        description=f"Extra controller charge #{bookings[0].id}{staff_family_service.credit_note(staff_family)}",
                         booked_date=booked_date_obj,
                         due_date=due_date,
                         source_channel=actor["source_channel"],
@@ -10405,10 +10426,13 @@ def settle_pending_booking_transactions(booking_id):
         actor = resolve_transaction_actor(request)
         payment_use_case = normalize_payment_use_case(mode, actor["source_channel"])
         credit_account = None
+        staff_family = None
         if payment_use_case == "monthly_credit":
+            from services.staff_family import credit_note, for_booking
+            staff_family = for_booking(booking.game.vendor_id if booking.game else 0, booking.id)
             credit_account = MonthlyCreditAccount.query.filter_by(
                 vendor_id=booking.game.vendor_id if booking.game else None,
-                user_id=booking.user_id,
+                user_id=staff_family["credit_user_id"] if staff_family else booking.user_id,
                 is_active=True
             ).with_for_update().first()
             if not credit_account:
@@ -10507,7 +10531,7 @@ def settle_pending_booking_transactions(booking_id):
                     transaction_id=None,
                     entry_type="charge",
                     amount=max(settled_amount - applied_waive_off, 0.0),
-                    description=f"Pending session settlement #{booking_id}",
+                    description=f"Pending session settlement #{booking_id}{credit_note(staff_family)}",
                     booked_date=datetime.utcnow().date(),
                     due_date=due_date,
                     source_channel=actor["source_channel"],
