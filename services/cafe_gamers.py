@@ -57,8 +57,10 @@ def create_account(name, phone, email):
 
 
 def is_cafe_gamer(session, vendor_id, user_id):
-    return bool(session.execute(text("""SELECT 1 WHERE
+    saved = ("OR EXISTS (SELECT 1 FROM cafe_member_profiles WHERE vendor_id=:v AND user_id=:u)"
+             if saved_gamers_ready(session) else "")
+    return bool(session.execute(text(f"""SELECT 1 WHERE
         EXISTS (SELECT 1 FROM transactions WHERE vendor_id=:v AND user_id=:u)
         OR EXISTS (SELECT 1 FROM monthly_credit_accounts WHERE vendor_id=:v AND user_id=:u)
-        OR EXISTS (SELECT 1 FROM cafe_member_profiles WHERE vendor_id=:v AND user_id=:u)"""),
+        {saved}"""),
         {"v": int(vendor_id), "u": int(user_id)}).first())

@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = '''
 CREATE TABLE vendors(id integer primary key, cafe_name text);
 CREATE TABLE contact_info(id serial primary key, phone text, parent_id integer, parent_type text);
+CREATE TABLE monthly_credit_accounts(id serial primary key, vendor_id integer, user_id integer);
+CREATE TABLE cafe_member_profiles(vendor_id integer, user_id integer);
+INSERT INTO cafe_member_profiles VALUES (1,8),(2,9);
 CREATE TABLE vendor_tax_profiles(id serial primary key, vendor_id integer, gst_registered boolean, gst_enabled boolean,
  gst_rate float, tax_inclusive boolean, state_code text, place_of_supply_state_code text);
 CREATE TABLE extra_service_categories(id integer primary key, vendor_id integer, name text, is_active boolean);
@@ -155,6 +158,23 @@ def test_phone_links_an_existing_gamer(env):
     sale = sell(env, customer_phone='98765-43210').json['sale']
     assert sale['user_id'] == 5
     assert rows(env, 'SELECT user_id FROM transactions')[0]['user_id'] == 5
+
+
+def test_picked_gamer_without_a_phone_is_linked(env):
+    assert sell(env, customer_name='Kid', customer_id=8).json['sale']['user_id'] == 8
+    # The gamer staff picked wins over whoever else has that number.
+    assert sell(env, customer_id=8, customer_phone='9876543210').json['sale']['user_id'] == 8
+
+
+@pytest.mark.parametrize('customer_id', [9, 'x', True, -1, 10**12, None])
+def test_unknown_picked_gamer_never_stops_the_sale(env, customer_id):
+    res = sell(env, customer_id=customer_id)
+    assert res.status_code == 201 and res.json['sale']['user_id'] is None
+
+
+def test_sale_needs_no_customer_details(env):
+    sale = sell(env).json['sale']
+    assert (sale['customer_name'], sale['customer_phone'], sale['user_id']) == ('Walk-in customer', None, None)
 
 
 def test_gst_exclusive_collects_tax_on_top(env):

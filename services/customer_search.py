@@ -28,8 +28,16 @@ def search_booked_customers(session, vendor_id, query, field, limit):
     # Treat wildcard characters as customer text rather than SQL patterns.
     prefix = query.strip().lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
+    # A surname finds "Arun Sharma" too, and a number saved as +91... is found without the +91.
     def like_any(cols):
-        return " OR ".join(f"{column} LIKE :prefix ESCAPE '!'" for column in cols)
+        tests = []
+        for column in cols:
+            tests.append(f"{column} LIKE :prefix ESCAPE '!'")
+            if "name" in column:
+                tests.append(f"{column} LIKE :word ESCAPE '!'")
+            elif "phone" in column or "whatsapp" in column:
+                tests.append(f"{column} LIKE :plus91 ESCAPE '!'")
+        return " OR ".join(tests)
 
     # The phone or email the desk typed can differ from the one on the Hash account.
     saved_selected = [f"lower(p.{key})" for key in keys if key != "name"] if saved else []
@@ -73,5 +81,6 @@ def search_booked_customers(session, vendor_id, query, field, limit):
         {where_search}
         ORDER BY u.id DESC
         LIMIT :limit
-    """), {"vendor_id": int(vendor_id), "prefix": prefix + "%", "limit": max(1, min(int(limit), 25))}).mappings().all()
+    """), {"vendor_id": int(vendor_id), "prefix": prefix + "%", "word": "% " + prefix + "%",
+           "plus91": "+91" + prefix + "%", "limit": max(1, min(int(limit), 25))}).mappings().all()
     return [dict(row) for row in rows]
