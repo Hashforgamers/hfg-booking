@@ -1,6 +1,7 @@
 from services.legacy_pass_checkout import pass_order_auth, is_legacy_pass_request, is_legacy_pass_order, claim_legacy_payment, LEGACY_PASS_VERSION
 from flask import Blueprint, request, jsonify, current_app, g,  make_response
 from services.booking_service import BookingService
+from services.desk_payments import refund_shares, split_rows
 from services.cafe_payment_policy import PLATFORM_PURPOSES, cafe_context_required
 from db.extensions import db
 from models.slot import Slot
@@ -5174,7 +5175,15 @@ def new_booking(vendor_id, payload=None):
         if desk_mode not in {'cash', 'card', 'upi', 'pay_at_cafe', 'pay_in_cafe', 'pass', 'monthly_credit', 'cafe_wallet'}:
             return jsonify(message='Unsupported desk payment method. Use verified app checkout for wallets or gateway.'), 400
         from services.cash_shift_guard import cash_shift_block
-        blocked = cash_shift_block(vendor_id, desk_mode)
+        # Paid now in more than one way: [{mode, amount}] with a desk paymentType.
+        from services import desk_payments
+        try:
+            payment_parts = desk_payments.parse_parts(data.get("payments"))
+        except desk_payments.PaymentError as exc:
+            return jsonify(success=False, message=exc.message), exc.status
+        if payment_parts and desk_mode not in payment_parts:
+            return jsonify(success=False, message="Enter how much was paid each way."), 400
+        blocked = cash_shift_block(vendor_id, "cash" if payment_parts and "cash" in payment_parts else desk_mode)
         if blocked:
             return blocked
         from services.payment_methods import require_method
@@ -6418,6 +6427,9 @@ def new_booking(vendor_id, payload=None):
         BookingService.insert_vendor_booking_rows(
             vendor_id, transactions, bookings, user, available_game, slot_map, booking_runtime
         )
+        if payment_parts:
+            charged = Transaction.query.filter(Transaction.booking_id.in_([b.id for b in bookings]))
+            desk_payments.allocate_ids([tx.id for tx in charged], payment_parts, before_tax=True)
         db.session.commit()
         current_app.logger.info(
             "new_booking.persisted vendor_id=%s bookings=%s elapsed_ms=%.1f",
@@ -6860,7 +6872,9 @@ def cancel_bookings_with_refund(
         payment_use_case = str(getattr(tx, "payment_use_case", "") or getattr(tx, "mode_of_payment", "")).strip().lower()
         settlement_status = str(getattr(tx, "settlement_status", "")).strip().lower()
         payment_mode = str(getattr(tx, "mode_of_payment", "")).strip().lower()
-        paid_amount = max(_safe_float(getattr(tx, "amount", 0.0), 0.0), 0.0)
+        # A payment split between cash, UPI and card is one row per method.
+        paid_rows = split_rows(booking_txs, tx)
+        paid_amount = sum(max(_safe_float(t.amount, 0.0), 0.0) for t in paid_rows)
         if payment_mode == 'cafe_wallet':
             paid_amount = sum(max(_safe_float(t.amount,0.0),0.0) for t in booking_txs
                 if t.mode_of_payment=='cafe_wallet' and t.settlement_status=='paid')
@@ -6913,29 +6927,31 @@ def cancel_bookings_with_refund(
         if tx and refund_amount > 0 and chosen_repayment != "none":
             if actor_scope == "dashboard" and chosen_repayment != "credit":
                 from services.cash_shift_guard import require_cash_shift
-                require_cash_shift(tx.vendor_id, tx.mode_of_payment)  # cash handed back from the drawer
-            refund_tx = Transaction(
-                booking_id=booking.id,
-                vendor_id=tx.vendor_id,
-                user_id=booking.user_id,
-                booked_date=booked_date,
-                booking_date=now_utc.date(),
-                booking_time=now_utc.time(),
-                user_name=f"{tx.user_name} {chosen_repayment.upper()}-{tx.id}",
-                original_amount=-refund_amount,
-                discounted_amount=0,
-                amount=-refund_amount,
-                mode_of_payment=tx.mode_of_payment,
-                payment_use_case=tx.payment_use_case,
-                booking_type=chosen_repayment,
-                settlement_status="processed" if chosen_repayment == "credit" else "pending",
-                source_channel=actor_source,
-                initiated_by_staff_id=actor["staff_id"],
-                initiated_by_staff_name=actor["staff_name"],
-                initiated_by_staff_role=actor["staff_role"],
-                app_fee_amount=0.0,
-            )
-            db.session.add(refund_tx)
+                for paid, _ in refund_shares(paid_rows, refund_amount):
+                    require_cash_shift(tx.vendor_id, paid.mode_of_payment)  # cash handed back from the drawer
+            for paid, share in refund_shares(paid_rows, refund_amount):
+                refund_tx = Transaction(
+                    booking_id=booking.id,
+                    vendor_id=tx.vendor_id,
+                    user_id=booking.user_id,
+                    booked_date=booked_date,
+                    booking_date=now_utc.date(),
+                    booking_time=now_utc.time(),
+                    user_name=f"{tx.user_name} {chosen_repayment.upper()}-{paid.id}",
+                    original_amount=-share,
+                    discounted_amount=0,
+                    amount=-share,
+                    mode_of_payment=paid.mode_of_payment,
+                    payment_use_case=paid.payment_use_case,
+                    booking_type=chosen_repayment,
+                    settlement_status="processed" if chosen_repayment == "credit" else "pending",
+                    source_channel=actor_source,
+                    initiated_by_staff_id=actor["staff_id"],
+                    initiated_by_staff_name=actor["staff_name"],
+                    initiated_by_staff_role=actor["staff_role"],
+                    app_fee_amount=0.0,
+                )
+                db.session.add(refund_tx)
             refund_total += refund_amount
 
             if payment_mode == 'cafe_wallet':
@@ -7288,7 +7304,8 @@ def mark_bookings_no_show(
         payment_use_case = str(getattr(tx, "payment_use_case", "") or getattr(tx, "mode_of_payment", "")).strip().lower()
         settlement_status = str(getattr(tx, "settlement_status", "")).strip().lower()
         payment_mode = str(getattr(tx, "mode_of_payment", "")).strip().lower()
-        paid_amount = max(_safe_float(getattr(tx, "amount", 0.0), 0.0), 0.0)
+        paid_rows = split_rows(booking_txs, tx)
+        paid_amount = sum(max(_safe_float(t.amount, 0.0), 0.0) for t in paid_rows)
 
         is_pass_payment = (
             payment_use_case in {"pass", "cafe_pass", "global_pass"}
@@ -7363,29 +7380,31 @@ def mark_bookings_no_show(
                     if tx:
                         if actor_scope == "dashboard":
                             from services.cash_shift_guard import require_cash_shift
-                            require_cash_shift(tx.vendor_id, tx.mode_of_payment)
-                        refund_tx = Transaction(
-                            booking_id=booking.id,
-                            vendor_id=tx.vendor_id,
-                            user_id=booking.user_id,
-                            booked_date=booked_date,
-                            booking_date=now_utc.date(),
-                            booking_time=now_utc.time(),
-                            user_name=f"{tx.user_name} NO_SHOW_REFUND-{tx.id}",
-                            original_amount=-refund_amount,
-                            discounted_amount=0,
-                            amount=-refund_amount,
-                            mode_of_payment=tx.mode_of_payment,
-                            payment_use_case=tx.payment_use_case,
-                            booking_type="no_show_refund",
-                            settlement_status="processed",
-                            source_channel=actor_source,
-                            initiated_by_staff_id=actor["staff_id"],
-                            initiated_by_staff_name=actor["staff_name"],
-                            initiated_by_staff_role=actor["staff_role"],
-                            app_fee_amount=0.0,
-                        )
-                        db.session.add(refund_tx)
+                            for paid, _ in refund_shares(paid_rows, refund_amount):
+                                require_cash_shift(tx.vendor_id, paid.mode_of_payment)
+                        for paid, share in refund_shares(paid_rows, refund_amount):
+                            refund_tx = Transaction(
+                                booking_id=booking.id,
+                                vendor_id=tx.vendor_id,
+                                user_id=booking.user_id,
+                                booked_date=booked_date,
+                                booking_date=now_utc.date(),
+                                booking_time=now_utc.time(),
+                                user_name=f"{tx.user_name} NO_SHOW_REFUND-{paid.id}",
+                                original_amount=-share,
+                                discounted_amount=0,
+                                amount=-share,
+                                mode_of_payment=paid.mode_of_payment,
+                                payment_use_case=paid.payment_use_case,
+                                booking_type="no_show_refund",
+                                settlement_status="processed",
+                                source_channel=actor_source,
+                                initiated_by_staff_id=actor["staff_id"],
+                                initiated_by_staff_name=actor["staff_name"],
+                                initiated_by_staff_role=actor["staff_role"],
+                                app_fee_amount=0.0,
+                            )
+                            db.session.add(refund_tx)
                         refund_total += refund_amount
 
         booking.status = "no_show"
@@ -10410,6 +10429,14 @@ def settle_pending_booking_transactions(booking_id):
         body = request.get_json(silent=True) or {}
         mode = str(body.get("mode_of_payment") or "").strip().lower()
         waive_off_amount = float(body.get("waive_off_amount") or 0.0)
+        # Paid in more than one way: [{mode, amount}]. Rows are settled as one, then split.
+        from services import desk_payments
+        try:
+            parts = desk_payments.parse_parts(body.get("payments"), allow_credit=True)
+        except desk_payments.PaymentError as exc:
+            return jsonify(success=False, message=exc.message), exc.status
+        if parts:
+            mode = next((m for m in parts if m != "monthly_credit"), "monthly_credit")
         if not mode:
             return jsonify({"success": False, "message": "mode_of_payment is required"}), 400
         if mode not in {'cash', 'card', 'upi', 'pay_at_cafe', 'monthly_credit'}:
@@ -10421,7 +10448,7 @@ def settle_pending_booking_transactions(booking_id):
         if not booking:
             return jsonify({"success": False, "message": "Booking not found"}), 404
         from services.cash_shift_guard import cash_shift_block
-        blocked = cash_shift_block(booking.game.vendor_id if booking.game else None, mode)
+        blocked = cash_shift_block(booking.game.vendor_id if booking.game else None, "cash" if parts and "cash" in parts else mode)
         if blocked:
             return blocked
 
@@ -10449,7 +10476,7 @@ def settle_pending_booking_transactions(booking_id):
         payment_use_case = normalize_payment_use_case(mode, actor["source_channel"])
         credit_account = None
         staff_family = None
-        if payment_use_case == "monthly_credit":
+        if payment_use_case == "monthly_credit" or (parts and "monthly_credit" in parts):
             from services.staff_family import credit_note, for_booking
             staff_family = for_booking(booking.game.vendor_id if booking.game else 0, booking.id)
             credit_account = MonthlyCreditAccount.query.filter_by(
@@ -10480,8 +10507,17 @@ def settle_pending_booking_transactions(booking_id):
             pending_total += max(line_total, 0.0)
 
         applied_waive_off = min(max(waive_off_amount, 0.0), pending_total)
+        # What goes on credit: everything, or only that part of a split payment.
+        credit_charge = max(pending_total - applied_waive_off, 0.0)
+        if parts:
+            try:
+                parts = desk_payments.fit(parts, int(round(credit_charge * 100)))
+            except desk_payments.PaymentError as exc:
+                db.session.rollback()
+                return jsonify(success=False, message=exc.message), exc.status
+            credit_charge = parts.get("monthly_credit", 0) / 100
         if credit_account:
-            projected_credit_charge = max(pending_total - applied_waive_off, 0.0)
+            projected_credit_charge = credit_charge
             credit_limit_error = validate_monthly_credit_capacity(credit_account, projected_credit_charge)
             if credit_limit_error:
                 return jsonify(credit_limit_error), 400
@@ -10520,6 +10556,8 @@ def settle_pending_booking_transactions(booking_id):
                 total_with_tax=-applied_waive_off
             )
             db.session.add(discount_tx)
+        else:
+            discount_tx = None
 
         settled_amount = 0.0
         settled_ids = []
@@ -10542,7 +10580,11 @@ def settle_pending_booking_transactions(booking_id):
             tx.initiated_by_staff_role = actor["staff_role"]
             settled_ids.append(tx.id)
 
-        if credit_account and settled_amount > 0:
+        if parts and settled_ids:
+            db.session.flush()
+            desk_payments.allocate_ids(settled_ids + ([discount_tx.id] if discount_tx else []), parts)
+
+        if credit_account and credit_charge > 0:
             due_date = compute_credit_due_date(
                 datetime.utcnow().date(),
                 credit_account.billing_cycle_day
@@ -10552,7 +10594,7 @@ def settle_pending_booking_transactions(booking_id):
                     account_id=credit_account.id,
                     transaction_id=None,
                     entry_type="charge",
-                    amount=max(settled_amount - applied_waive_off, 0.0),
+                    amount=credit_charge,
                     description=f"Pending session settlement #{booking_id}{credit_note(staff_family)}",
                     booked_date=datetime.utcnow().date(),
                     due_date=due_date,
@@ -10561,7 +10603,7 @@ def settle_pending_booking_transactions(booking_id):
                     staff_name=actor["staff_name"],
                 )
             )
-            credit_account.outstanding_amount = float(credit_account.outstanding_amount or 0) + max(settled_amount - applied_waive_off, 0.0)
+            credit_account.outstanding_amount = float(credit_account.outstanding_amount or 0) + credit_charge
 
         db.session.commit()
 

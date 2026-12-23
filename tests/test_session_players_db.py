@@ -107,7 +107,7 @@ def env(monkeypatch, tmp_path):
                 value = [dict(r) for r in run(sql, **p).mappings()]; db.session.rollback()
                 return value
 
-            def start(players=2, minutes=60, elapsed=0, payment="pay_at_cafe", members=(), desk=True, console=STATION, game=GAME):
+            def start(players=2, minutes=60, elapsed=0, payment="pay_at_cafe", members=(), desk=True, console=STATION, game=GAME, **extra):
                 """A desk walk-in through newBooking, then moved back so `elapsed` minutes have been played."""
                 subtotal = 140 * players * minutes / 60
                 body = {"consoleType": "PS5" if game == GAME else "PC", "name": "aakash sasanwar", "phone": "9000009162", "userId": 5, "bookingType": "direct",
@@ -116,6 +116,7 @@ def env(monkeypatch, tmp_path):
                         "squadDetails": {"enabled": players > 1, "playerCount": players, "members": list(members)}}
                 if desk:
                     body.update(deskProfile="level3", deskRevision=1, deskConsoleIds=[console], deskSubtotal=subtotal)
+                body.update(extra)
                 made = call("POST", "/newBooking/vendor/1", body)
                 assert made.status_code == 200, made.json
                 [bid] = made.json["booking_ids"]
@@ -381,3 +382,10 @@ def test_an_ended_session_takes_nobody_new(env):
     bid = env.start()
     env.run("UPDATE vendor_1_dashboard SET book_status='completed'"); env.db.session.commit()
     assert env.players(bid).json["can_add"] is False and env.add(bid, expected=280).status_code == 409
+
+
+def test_new_booking_paid_part_cash_part_upi(env):
+    bid = env.start(players=2, minutes=60, payment="Cash", payments=[{"mode": "cash", "amount": 100}, {"mode": "upi", "amount": 180}])
+    paid = env.rows("SELECT mode_of_payment, amount, settlement_status, reference_id FROM transactions WHERE booking_id=:b ORDER BY amount", b=bid)
+    assert [(r["mode_of_payment"].lower(), r["amount"], r["settlement_status"]) for r in paid] == [("cash", 100, "completed"), ("upi", 180, "completed")]
+    assert sum(1 for r in paid if str(r["reference_id"] or "").startswith("split:")) == 1

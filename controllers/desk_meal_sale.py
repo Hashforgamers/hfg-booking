@@ -157,7 +157,9 @@ def _sale_json(row):
 
 SALE_SELECT = """SELECT s.id, s.transaction_id, s.customer_name, s.customer_phone, s.user_id, s.items,
     s.subtotal, s.discount, s.total, s.mode_of_payment, s.staff_name, s.created_at,
-    GREATEST(s.total, ROUND(COALESCE(NULLIF(t.total_with_tax, 0), s.total)::numeric))::int AS collect
+    GREATEST(s.total, ROUND(COALESCE(NULLIF(t.total_with_tax + COALESCE((SELECT SUM(c.total_with_tax) FROM transactions c
+        WHERE c.vendor_id=t.vendor_id AND c.booking_date=t.booking_date AND c.reference_id='split:' || t.id
+        AND c.amount > 0), 0), 0), s.total)::numeric))::int AS collect
     FROM desk_meal_sales s JOIN transactions t ON t.id=s.transaction_id"""
 
 
@@ -169,6 +171,12 @@ def _existing(vendor_id, key):
 
 def create_sale(vendor_id, data):
     wanted, mode, discount, key, name, phone = _parse(data)
+    # Paid in more than one way: [{mode, amount}].
+    from services import desk_payments
+    try:
+        parts = desk_payments.parse_parts(data.get("payments"))
+    except desk_payments.PaymentError as error:
+        raise SaleError(error.message, error.status)
     already = _existing(vendor_id, key)
     if already:
         return already, False
@@ -247,8 +255,13 @@ def create_sale(vendor_id, data):
         VALUES (:v, :tx, :u, :name, :phone, CAST(:items AS jsonb), :sub, :disc, :total, :mode, :key, :sid, :sname)"""), {
         "v": vendor_id, "tx": tx_id, "u": user_id, "name": name, "phone": phone,
         "items": json.dumps(items), "sub": subtotal, "disc": discount, "total": total,
-        "mode": mode, "key": key, "sid": actor["staff_id"], "sname": actor["staff_name"],
+        "mode": max(parts, key=parts.get) if parts else mode, "key": key, "sid": actor["staff_id"], "sname": actor["staff_name"],
     })
+    if parts:
+        try:
+            desk_payments.allocate_ids([tx_id], parts, before_tax=True)
+        except desk_payments.PaymentError as error:
+            raise SaleError(error.message, error.status)
     sale = _existing(vendor_id, key)
     sale["member_discount"] = member_discount
     return sale, True

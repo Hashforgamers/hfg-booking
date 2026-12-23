@@ -21,7 +21,7 @@ from services.vendor_access import require_vendor_permission
 booking_extend_blueprint = Blueprint("booking_extend", __name__)
 
 PASS_THROUGH = ("paymentType", "deskProfile", "deskRevision", "pricingGame", "deskPricingMode",
-                "waiveOffAmount", "selectedMeals", "pass_uid", "pass_verification_token")
+                "waiveOffAmount", "selectedMeals", "payments", "pass_uid", "pass_verification_token")
 
 
 def _error(status, code, message, **extra):

@@ -31,7 +31,7 @@ def booking_details(vendor_id, booking_id):
     payload = details_payload(
         {"id": booking.id, "status": booking.status, "booking_mode": booking.booking_mode,
          "created_at": _iso(booking.created_at), "squad_details": booking.squad_details},
-        [{"amount": t.amount, "total_with_tax": t.total_with_tax, "settlement_status": t.settlement_status,
+        [{"amount": t.amount, "booking_type": t.booking_type, "total_with_tax": t.total_with_tax, "settlement_status": t.settlement_status,
           "payment_use_case": t.payment_use_case, "mode_of_payment": t.mode_of_payment, "source_channel": t.source_channel,
           "initiated_by_staff_name": t.initiated_by_staff_name, "initiated_by_staff_role": t.initiated_by_staff_role,
           "created_at": _iso(t.created_at)} for t in txs],

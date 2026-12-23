@@ -75,6 +75,7 @@ def env(monkeypatch):
     access = types.ModuleType('services.vendor_access'); access.require_vendor_permission = permission
     monkeypatch.setitem(sys.modules, 'services.vendor_access', access)
     monkeypatch.delitem(sys.modules, 'controllers.desk_meal_sale', raising=False)
+    monkeypatch.delitem(sys.modules, 'services.desk_payments', raising=False)
     controller = importlib.import_module('controllers.desk_meal_sale')
     emitted = []
     app.extensions['socketio'] = SimpleNamespace(emit=lambda *a, **k: emitted.append((a, k)))
@@ -117,6 +118,17 @@ def test_sale_records_a_completed_booking_less_transaction_in_whole_rupees(env):
     assert tx['initiated_by_staff_name'] == 'Asha' and tx['source_channel'] == 'dashboard'
     assert rows(env, 'SELECT stock_quantity FROM extra_service_menus WHERE id=12')[0]['stock_quantity'] == 2
     assert env.emitted[0][0][0] == 'desk_meal_sale'
+
+
+def test_sale_paid_part_cash_part_upi(env):
+    res = sell(env, items=[{'menu_item_id': 11, 'quantity': 2}], payments=[{'mode': 'cash', 'amount': 100}, {'mode': 'upi', 'amount': 79}])
+    assert res.status_code == 201, res.json
+    assert res.json['sale']['collect'] == 179 and res.json['sale']['mode_of_payment'] == 'cash'
+    paid = rows(env, 'SELECT mode_of_payment, amount, meals_amount FROM transactions ORDER BY amount')
+    assert [(r['mode_of_payment'], r['amount'], r['meals_amount']) for r in paid] == [('upi', 79, 79), ('cash', 100, 100)]
+    short = sell(env, payments=[{'mode': 'cash', 'amount': 100}])
+    assert short.status_code == 409 and 'add up to' in short.json['error']
+    assert len(rows(env, 'SELECT id FROM transactions')) == 2
 
 
 def test_same_request_key_does_not_charge_twice(env):
