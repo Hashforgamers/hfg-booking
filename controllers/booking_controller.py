@@ -6729,6 +6729,7 @@ def cancel_bookings_with_refund(
     actor_user_id=None,
     enforce_user_ownership=False,
     apply_cancellation_fee=False,
+    actor=None,
 ):
     if not booking_ids:
         raise ValueError("booking_id or booking_ids required")
@@ -6743,7 +6744,7 @@ def cancel_bookings_with_refund(
     if not parsed_ids:
         raise ValueError("booking_id or booking_ids required")
 
-    actor = resolve_transaction_actor(request)
+    actor = actor or resolve_transaction_actor(request)
     normalized_scope = str(actor_scope or "").strip().lower()
     actor_source = normalized_scope if normalized_scope in {"app", "dashboard"} else actor["source_channel"]
     now_utc = datetime.utcnow()
