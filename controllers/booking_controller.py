@@ -8303,6 +8303,12 @@ def _collect_vendor_user_ids(vendor_id_int: int):
     )
     user_ids.update([row[0] for row in squad_user_ids if row and row[0]])
 
+    # 5) Gamers saved at the desk before their first booking.
+    from services.cafe_gamers import saved_gamers_ready
+    if saved_gamers_ready(db.session):
+        saved = db.session.execute(text("SELECT user_id FROM cafe_member_profiles WHERE vendor_id=:v"), {"v": vendor_id_int})
+        user_ids.update(row[0] for row in saved)
+
     return user_ids
 
 

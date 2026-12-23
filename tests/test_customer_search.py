@@ -1,10 +1,12 @@
 import unittest
 from sqlalchemy import create_engine, text
+from services import cafe_gamers
 from services.customer_search import search_booked_customers
 
 
 class CustomerSearchTests(unittest.TestCase):
     def setUp(self):
+        cafe_gamers._ready = False  # each test has its own database
         self.engine = create_engine('sqlite://')
         self.addCleanup(self.engine.dispose)
         self.db = self.engine.connect()
@@ -59,6 +61,14 @@ class CustomerSearchTests(unittest.TestCase):
         self._add_credit_gamer()
         self.assertEqual(search_booked_customers(self.db, 7, 'Elsewhere', 'name', 8), [])
         self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, '', 'all', 8)], [5000, 4, 2, 1])
+
+    def test_gamer_saved_at_the_desk_without_bookings_is_found(self):
+        self.db.execute(text('CREATE TABLE cafe_member_profiles (vendor_id INTEGER, user_id INTEGER, phone TEXT, email TEXT)'))
+        self.db.execute(text("INSERT INTO users VALUES (6000, 'Saved Gamer')"))
+        self.db.execute(text("INSERT INTO cafe_member_profiles VALUES (7, 6000, '9820011223', NULL)"))
+        for field, query in [('name', 'saved'), ('phone', '98200'), ('all', '98200')]:
+            self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, query, field, 8)], [6000], (field, query))
+        self.assertEqual(search_booked_customers(self.db, 8, 'saved', 'name', 8), [])
 
 if __name__ == '__main__':
     unittest.main()
