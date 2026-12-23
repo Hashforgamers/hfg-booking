@@ -199,3 +199,21 @@ def public_plan(row):
 def plan_snapshot(plan):
     keys = ("name", "price", "duration_days", "free_offpeak_minutes", "perks", *PERCENT_FIELDS)
     return {key: plan[key] for key in keys}
+
+
+def upgrade_terms(current, plan, today):
+    """What moving a member to a bigger plan today costs, or None when it isn't an upgrade.
+
+    The unused days of the current plan (today included) are taken off the new plan's price,
+    and the new plan then runs its full length from today."""
+    old = current["plan"]
+    ends = date.fromisoformat(current["ends_on"])
+    length = (ends - date.fromisoformat(current["starts_on"])).days + 1
+    left = min((ends - today).days + 1, length)
+    if plan["id"] == current["plan_id"] or plan["price"] <= int(old["price"]) or left < 1:
+        return None
+    credit = rupees(Decimal(int(old["price"])) * left / Decimal(length))
+    if credit >= plan["price"]:
+        return None
+    return {"membership_id": current["id"], "from_plan": old["name"], "days_left": left,
+            "credit": credit, "price": plan["price"] - credit}
