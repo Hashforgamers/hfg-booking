@@ -169,8 +169,35 @@ def test_staff_fill_in_the_missing_name(env):
     assert saved.json["players"][1]["name"] == "Vikas Rao" and saved.json["players"][1]["user_id"]
     assert env.details(bid)["members"] == [{"name": "Vikas Rao", "phone": "9876500000"}]
     assert due(env, bid) == 280  # a name never changes the bill
-    for position, body, status in ((3, {"name": "X"}, 404), (1, {"name": "X"}, 404), (2, {"name": " "}, 400), (2, {"name": "X", "phone": "12"}, 400)):
+    for position, body, status in ((3, {"name": "X"}, 404), (0, {"name": "X"}, 404), (2, {"name": " "}, 400), (2, {"name": "X", "phone": "12"}, 400)):
         assert env.call("PUT", f"/vendor/1/bookings/{bid}/players/{position}", body).status_code == status
+
+
+def test_staff_correct_any_existing_player_without_touching_their_hash_account(env):
+    bid = env.start(members=[{"name": "Vikas", "phone": "9876500000"}])
+    edit = lambda position, **body: env.call("PUT", f"/vendor/1/bookings/{bid}/players/{position}", body)
+    assert edit(2, name="Vikas Rao", phone="9876500001").json["players"][1]["phone"] == "9876500001"
+    main = edit(1, name="Akash S", phone="9000009163")
+    assert main.status_code == 200, main.json
+    assert [(p["name"], p["phone"]) for p in main.json["players"]] == [("Akash S", "9000009163"), ("Vikas Rao", "9876500001")]
+    assert env.one("SELECT username FROM vendor_1_dashboard WHERE book_id=:b", b=bid) == "Akash S"  # the floor
+    assert env.one("SELECT name FROM users WHERE id=5") == "aakash sasanwar"
+    assert env.one("SELECT phone FROM contact_info WHERE parent_id=5") == "9000009162"
+    assert env.one("SELECT member_user_id FROM booking_squad_members WHERE booking_id=:b AND member_position=1", b=bid) == 5
+    assert due(env, bid) == 280
+    # The corrected names carry into an extension, for a group and for one player.
+    longer = env.call("POST", f"/vendor/1/bookings/{bid}/extend", {"minutes": 60, "paymentType": "pay_at_cafe", "deskProfile": "level3", "deskPricingMode": "variants"})
+    assert longer.status_code == 200, longer.json
+    [new] = longer.json["booking_ids"]
+    assert env.one("SELECT username FROM vendor_1_dashboard WHERE book_id=:b", b=new) == "Akash S"
+    assert [p["name"] for p in env.players(new).json["players"]] == ["Akash S", "Vikas Rao"]
+
+
+def test_a_single_player_can_be_corrected_and_stays_a_single_player(env):
+    bid = env.start(players=1)
+    saved = env.call("PUT", f"/vendor/1/bookings/{bid}/players/1", {"name": "Akash S", "phone": ""})
+    assert saved.status_code == 200 and saved.json["player_count"] == 1 and saved.json["players"][0]["name"] == "Akash S"
+    assert not (env.details(bid) or {}).get("members") and due(env, bid) == 140
 
 
 def test_two_friends_join_for_the_whole_slot_and_pay_at_the_end(env):

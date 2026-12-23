@@ -2,7 +2,7 @@
 
 GET  /api/vendor/<v>/bookings/<b>/players[?add=2&joined_at=...]   players, and the price for `add` more
 POST /api/vendor/<v>/bookings/<b>/players                         add friends and record their charge
-PUT  /api/vendor/<v>/bookings/<b>/players/<position>              fill in a missing name or phone
+PUT  /api/vendor/<v>/bookings/<b>/players/<position>              fill in or correct a name and phone
 """
 from flask import Blueprint, current_app, jsonify, request
 
@@ -64,7 +64,7 @@ def post_players(vendor_id, booking_id):
 @session_players_blueprint.route("/vendor/<int:vendor_id>/bookings/<int:booking_id>/players/<int:position>", methods=["PUT"])
 @require_vendor_permission("booking.manage")
 def put_player(vendor_id, booking_id, position):
-    result = session_players.name_player(vendor_id, booking_id, position, request.get_json(silent=True) or {})
+    result = session_players.edit_player(vendor_id, booking_id, position, request.get_json(silent=True) or {})
     db.session.commit()
     _announce(vendor_id, booking_id, "players_updated", player_count=result["player_count"])
     return jsonify(success=True, **result)

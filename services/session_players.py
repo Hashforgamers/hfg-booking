@@ -187,14 +187,17 @@ def member_rows(booking_ids, preferred=None):
     return list(by_booking[best].values())
 
 
-def copy_members(from_ids, booking_id, to_id):
-    """Give an extension the same players, at the same positions."""
+def copy_members(vendor_id, from_ids, booking_id, to_id):
+    """Give an extension the same players, at the same positions, edited names included."""
     from models.bookingSquadMember import BookingSquadMember
     rows = member_rows([i for i in from_ids if i != to_id], booking_id)
     if rows:
         BookingSquadMember.query.filter_by(booking_id=to_id).delete()
         for row in rows:
             _save_member([to_id], int(row["member_position"]), row["name_snapshot"], row["phone_snapshot"], row["member_user_id"])
+        main = next((r["name_snapshot"] for r in rows if int(r["member_position"]) == 1), None)
+        if main:
+            _show_name(vendor_id, [to_id], main)
 
 
 def captain_of(user_id):
@@ -527,25 +530,43 @@ def add_players(vendor_id, booking_id, data, actor, now=None):
             "player_count": after, "players": roster(visit)}
 
 
-def name_player(vendor_id, booking_id, position, data):
-    """Fill in or correct the name and phone of a player already in the visit."""
+def edit_player(vendor_id, booking_id, position, data):
+    """Fill in or correct the name and phone of a player already in the visit.
+
+    The main gamer (position 1) is changed for this visit only: what the floor shows
+    for the session. Their Hash account, credit and wallet stay theirs.
+    """
     from controllers import booking_controller as bc
     [player] = clean_friends([data])
     visit = load(vendor_id, booking_id, lock=True)
-    if not 2 <= position <= visit["count"]:
+    if not 1 <= position <= visit["count"]:
         raise PlayersError("Choose one of the players in this session.", 404, "not_found")
-    if not any(int(r["member_position"]) == 1 for r in member_rows(visit["ids"], visit["booking"].id)):
-        captain = captain_of(visit["booking"].user_id)
-        _save_member(visit["ids"], 1, captain.get("name") or "Captain", captain.get("phone"), visit["booking"].user_id)
-    _save_member(visit["ids"], position, player["name"], player["phone"],
+    main_user = visit["booking"].user_id
+    if position > 1 and not any(int(r["member_position"]) == 1 for r in member_rows(visit["ids"], visit["booking"].id)):
+        captain = captain_of(main_user)
+        _save_member(visit["ids"], 1, captain.get("name") or "Captain", captain.get("phone"), main_user)
+    _save_member(visit["ids"], position, player["name"], player["phone"], main_user if position == 1 else
                  bc._resolve_or_create_squad_member_user(player["name"], player["phone"]))
+    if position == 1:
+        _show_name(vendor_id, visit["ids"], player["name"])
     db.session.flush()
     members = member_rows(visit["ids"], visit["booking"].id)
 
     def change(_row_id, details):
-        details.update(members=members_payload(members),
-                       member_user_ids=[int(m["member_user_id"]) for m in members if m["member_user_id"]])
+        if visit["count"] > 1:
+            details.update(members=members_payload(members),
+                           member_user_ids=[int(m["member_user_id"]) for m in members if m["member_user_id"]])
+        # A PC group shows each player's name on their own station.
+        stations = details.get("member_console_map")
+        if isinstance(stations, list):
+            details["member_console_map"] = [dict(row, member_name=player["name"])
+                                             if isinstance(row, dict) and row.get("member_position") == position else row for row in stations]
 
     _write_details(visit["ids"], change)
     db.session.expire_all()
     return {"player_count": visit["count"], "players": roster(visit)}
+
+
+def _show_name(vendor_id, booking_ids, name):
+    db.session.execute(text(f"UPDATE VENDOR_{int(vendor_id)}_DASHBOARD SET username=:n WHERE book_id = ANY(:ids)"),
+                       {"n": name, "ids": list(booking_ids)})

@@ -21,6 +21,9 @@ def _module(name, **attrs):
 
 
 class Session:
+    def commit(self):
+        pass
+
     def __init__(self, station="PC 02"):
         self.station = station
         self.rollbacks = 0
@@ -37,7 +40,7 @@ class Session:
 
 @pytest.fixture
 def env(monkeypatch):
-    state = types.SimpleNamespace(payloads=[], quotes=[], permissions=[], now=datetime(2030, 1, 1, 21, 40),
+    state = types.SimpleNamespace(copied=[], payloads=[], quotes=[], permissions=[], now=datetime(2030, 1, 1, 21, 40),
                                   station={"console_id": 12, "available": True, "max_minutes_available": 120},
                                   next_at=None, booking_result=None)
     session = Session()
@@ -70,6 +73,8 @@ def env(monkeypatch):
                                                        now_ist=lambda: state.now),
         "services.desk_consoles": _module("services.desk_consoles", chain_ids=lambda v, b: [int(b)],
                                           blocking_start=lambda v, c, spans, skip: state.next_at),
+        "services.session_players": _module("services.session_players", member_rows=lambda *a: [],
+                                             copy_members=lambda *a: state.copied.append(a)),
         "models": _module("models", __path__=[]),
         "models.user": _module("models.user", User=object),
         "models.contactInfo": _module("models.contactInfo", ContactInfo=contact),
@@ -107,6 +112,7 @@ def test_extension_starts_at_booked_end_on_own_station_covering_overtime(env):
     assert payload["flexConsoleIds"] == payload["deskConsoleIds"] == [12]
     assert payload["timingMode"] == "flex" and payload["durationMinutes"] == 30
     assert payload["userId"] == 5 and payload["name"] == "Kara" and payload["phone"] == "9000006567"
+    assert env.copied == [(1, [7], 7, 99)]  # same players, same names
     ext = res.json["extension"]
     assert ext["ends_at"] == "2030-01-01T22:00:00+05:30" and ext["overtime_covered_minutes"] == 10
     assert ext["station"] == "PC 02"

@@ -156,14 +156,12 @@ def extend_booking(vendor_id, booking_id):
         return jsonify(body), 409
     if status != 200:
         return jsonify(body), status
-    if squad["enabled"]:
-        # newBooking numbers the named players 2, 3...; keep the positions of this session,
-        # so a player nobody named yet stays the same player.
-        from services.session_players import copy_members
-        for new_id in body.get("booking_ids") or [body.get("booking_id")]:
-            if new_id:
-                copy_members(chain_ids(vendor_id, booking_id), booking_id, int(new_id))
-        db.session.commit()
+    # newBooking numbers the named players 2, 3...; keep the positions and names of this session,
+    # so a player nobody named yet stays the same player.
+    from services.session_players import copy_members
+    for new_id in body.get("booking_ids") or []:
+        copy_members(vendor_id, chain_ids(vendor_id, booking_id), int(booking_id), int(new_id))
+    db.session.commit()
     body["extension"] = {
         "extends_booking_id": int(booking_id),
         "console_id": target["console"],
