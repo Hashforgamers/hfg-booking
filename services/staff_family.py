@@ -184,6 +184,34 @@ def tag_bookings(vendor_id, booking_ids, family):
         [{**family, "b": int(b), "v": int(vendor_id)} for b in booking_ids])
 
 
+def set_family(vendor_id, booking_ids, member_id):
+    """Tag bookings that already exist (End session), or clear the tag with member_id None.
+
+    The gamer on the booking stays the same; only who pays and whose family it was changes."""
+    ids = sorted({int(b) for b in booking_ids})
+    if member_id is None and not ready():
+        return None
+    family = for_member(vendor_id, member_id) if member_id is not None else None
+    rows = db.session.execute(text("""SELECT b.id, b.user_id FROM bookings b JOIN available_games g ON g.id=b.game_id
+        WHERE b.id=ANY(:ids) AND g.vendor_id=:v ORDER BY b.id FOR UPDATE OF b"""), {"ids": ids, "v": vendor_id}).mappings().all()
+    if len(rows) != len(ids):
+        raise StaffFamilyError("Booking not found for this cafe.", 404)
+    for row in rows:
+        current = for_booking(vendor_id, row["id"])
+        owed_by = current["credit_user_id"] if current else row["user_id"]
+        owes_now = family["credit_user_id"] if family else row["user_id"]
+        # A charge already on someone's credit can't be shown under another person.
+        if owed_by != owes_now and db.session.execute(text("""SELECT 1 FROM transactions WHERE booking_id=:b
+                AND payment_use_case='monthly_credit' LIMIT 1"""), {"b": row["id"]}).scalar():
+            who = f"{current['staff_name']}'s" if current else "the gamer's"
+            raise StaffFamilyError(f"Booking #{row['id']} is already on {who} credit, so who pays can't be changed.", 409)
+    db.session.execute(text("DELETE FROM staff_family_bookings WHERE vendor_id=:v AND booking_id=ANY(:ids)"),
+                       {"v": vendor_id, "ids": ids})
+    if family:
+        tag_bookings(vendor_id, ids, family)
+    return family
+
+
 def credit_note(family):
     """Shown on the employee's credit statement, after what the charge was for."""
     return f" · family: {family['member_name']} ({family['relation']})" if family else ""
