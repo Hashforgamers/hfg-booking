@@ -79,9 +79,9 @@ def _is_owner():
     return isinstance(staff, dict) and str(staff.get("role") or "").lower() == "owner"
 
 
-def _owner():
+def _owner(what="discard a transaction"):
     if not _is_owner():
-        raise payments.PaymentError("Only the owner can discard a transaction.", 403)
+        raise payments.PaymentError(f"Only the owner can {what}.", 403)
     staff = g.vendor_claims["staff"]
     return {"staff_id": staff.get("id") or staff.get("staff_id") or "owner", "staff_name": staff.get("name") or "Owner"}
 
@@ -109,13 +109,17 @@ def discard_transaction(vendor_id):
         raise payments.PaymentError("Refresh Transactions and try again.")
     bill = transaction_discard.discard(vendor_id, _ids(data.get("transaction_ids") or []), reason, expected, actor)
     db.session.commit()
+    _announce(vendor_id, bill, "discarded")
+    return jsonify(success=True, bill=bill)
+
+
+def _announce(vendor_id, bill, status):
     from utils.realtime import emit_vendor_event
     try:
         emit_vendor_event(current_app.extensions.get("socketio"), "booking_payment_update",
-                          {"transaction_id": bill["transaction_ids"][0], "payment_use_case": "payment_discarded", "status": "discarded"}, vendor_id)
+                          {"transaction_id": bill["transaction_ids"][0], "payment_use_case": f"payment_{status}", "status": status}, vendor_id)
     except Exception:
-        current_app.logger.warning("transaction discard: socket emit failed for vendor %s", vendor_id)
-    return jsonify(success=True, bill=bill)
+        current_app.logger.warning("transaction %s: socket emit failed for vendor %s", status, vendor_id)
 
 
 @desk_payments.get("/vendor/<int:vendor_id>/desk-payments/discarded")
@@ -127,3 +131,12 @@ def discarded_transactions(vendor_id):
     result = transaction_discard.discarded(vendor_id, " ".join(str(request.args.get("q") or "").lstrip("#").split())[:80], page)
     db.session.rollback()
     return jsonify(success=True, **result)
+
+
+@desk_payments.post("/vendor/<int:vendor_id>/desk-payments/discarded/<int:discard_id>/restore")
+@require_vendor_permission("wallet.refund")
+def restore_transaction(vendor_id, discard_id):
+    bill = transaction_discard.restore(vendor_id, discard_id, _owner("add back a discarded transaction"))
+    db.session.commit()
+    _announce(vendor_id, bill, "restored")
+    return jsonify(success=True, bill=bill)

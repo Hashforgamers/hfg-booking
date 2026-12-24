@@ -3,7 +3,8 @@
 The bill's ``transactions`` rows are deleted, so every report, shift total, settlement and
 analytics query leaves them out without knowing about discards. A full copy of each row,
 with who did it and why, stays in ``cafe_activity_audit``, which the database never lets
-anyone change or delete.
+anyone change or delete. Adding a bill back puts those copies in the tables again and logs
+``payment.restored`` against the discard, which then leaves the Discarded list.
 
 Nothing here commits. Amounts are handled in paise.
 """
@@ -11,12 +12,16 @@ import json
 from datetime import datetime, timedelta
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from db.extensions import db
 from services import desk_payments as payments
 from services.desk_payments import PaymentError, SPLIT, line_paise, mode_of
 
 AUDIT_ACTION = "payment.discarded"
+RESTORED = "payment.restored"
+NOT_RESTORED = f"""NOT EXISTS (SELECT 1 FROM cafe_activity_audit r WHERE r.vendor_id=cafe_activity_audit.vendor_id
+    AND r.action='{RESTORED}' AND r.details->>'discard_id' = cafe_activity_audit.id::text)"""
 IST = timedelta(hours=5, minutes=30)
 # Tables that point at a transaction for something still in force, and what to tell the owner.
 IN_USE = {
@@ -144,17 +149,18 @@ def preview(vendor_id, ids):
 
 
 def _take_off_credit(vendor_id, rows, actor, reason):
+    """Returns the id of the correction written, if the bill was on credit."""
     charges = _credit_charges(vendor_id, rows)
     if not charges:
-        return
+        return None
     amount, account = round(sum(float(c["amount"] or 0) for c in charges), 2), charges[0]["account_id"]
     today = (datetime.utcnow() + IST).date()
     db.session.execute(text("""UPDATE monthly_credit_accounts SET updated_at=:now,
         outstanding_amount=GREATEST(0, round((outstanding_amount - :x)::numeric, 2)) WHERE id=:a"""), {"x": amount, "a": account, "now": datetime.utcnow()})
-    db.session.execute(text("""INSERT INTO monthly_credit_ledgers(account_id, entry_type, amount, description, booked_date, due_date,
-        source_channel, staff_id, staff_name, created_at) VALUES (:a, 'adjustment', :x, :d, :day, :day, :src, :sid, :sn, :now)"""), {
+    return db.session.execute(text("""INSERT INTO monthly_credit_ledgers(account_id, entry_type, amount, description, booked_date, due_date,
+        source_channel, staff_id, staff_name, created_at) VALUES (:a, 'adjustment', :x, :d, :day, :day, :src, :sid, :sn, :now) RETURNING id"""), {
         "a": account, "x": -amount, "d": f"Discarded by owner: {reason}"[:255], "day": today, "src": charges[0]["source_channel"] or "dashboard",
-        "sid": str(actor["staff_id"])[:100], "sn": actor["staff_name"], "now": datetime.utcnow()})
+        "sid": str(actor["staff_id"])[:100], "sn": actor["staff_name"], "now": datetime.utcnow()}).scalar()
 
 
 def discard(vendor_id, ids, reason, expected, actor):
@@ -173,6 +179,8 @@ def discard(vendor_id, ids, reason, expected, actor):
     params = {"t": view["transaction_ids"], "s": sales}
     copy = lambda table, where: db.session.execute(text(  # noqa: E731
         f"SELECT COALESCE(json_agg(row_to_json(x) ORDER BY x.id), '[]'::json) FROM {table} x WHERE {where}"), params).scalar()
+    links = lambda table, column: [list(r) for r in db.session.execute(text(  # noqa: E731
+        f"SELECT id, {column} FROM {table} WHERE {column} = ANY(:t)"), params)]
     kept = {"transactions": copy("transactions", "id = ANY(:t)")}
     if sales:
         if payments._table("meal_returns"):
@@ -181,18 +189,100 @@ def discard(vendor_id, ids, reason, expected, actor):
         kept["desk_meal_sales"] = copy("desk_meal_sales", "id = ANY(:s)")
         db.session.execute(text("DELETE FROM desk_meal_sales WHERE id = ANY(:s)"), params)
     elif payments._table("meal_returns"):
+        kept["refund_links"] = links("meal_returns", "refund_transaction_id")
         db.session.execute(text("UPDATE meal_returns SET refund_transaction_id=NULL WHERE refund_transaction_id = ANY(:t)"), params)
-    _take_off_credit(vendor_id, rows, actor, reason)
+    kept["credit_correction"] = _take_off_credit(vendor_id, rows, actor, reason)
     if payments._table("monthly_credit_ledgers"):
+        kept["credit_links"] = links("monthly_credit_ledgers", "transaction_id")
         db.session.execute(text("UPDATE monthly_credit_ledgers SET transaction_id=NULL WHERE transaction_id = ANY(:t)"), params)
     db.session.execute(text("DELETE FROM transactions WHERE id = ANY(:t)"), params)
-    db.session.execute(text("""INSERT INTO cafe_activity_audit(vendor_id, actor_id, actor_name, action, details, created_at)
-        VALUES (:v, :aid, :an, :a, CAST(:d AS json), :now)"""), {
-        "v": int(vendor_id), "aid": str(actor["staff_id"])[:80], "an": actor["staff_name"][:120], "a": AUDIT_ACTION, "now": datetime.utcnow(),
-        "d": json.dumps({"booking_id": view["booking_id"], "customer": view["customer"], "amount": total,
-                         "date": str(rows[0]["booking_date"]), "reason": reason, "rows": kept})})
+    _log(vendor_id, actor, AUDIT_ACTION, {"booking_id": view["booking_id"], "customer": view["customer"], "amount": total,
+                                          "date": str(rows[0]["booking_date"]), "reason": reason, "rows": kept})
     db.session.expire_all()
     return view
+
+
+def _log(vendor_id, actor, action, details):
+    db.session.execute(text("""INSERT INTO cafe_activity_audit(vendor_id, actor_id, actor_name, action, details, created_at)
+        VALUES (:v, :aid, :an, :a, CAST(:d AS json), :now)"""), {
+        "v": int(vendor_id), "aid": str(actor["staff_id"])[:80], "an": actor["staff_name"][:120], "a": action, "now": datetime.utcnow(),
+        "d": json.dumps(details)})
+
+
+def _put_back(table, rows):
+    """Insert the saved copies. Columns added since the discard take their default."""
+    if not rows:
+        return
+    saved = {key for row in rows for key in row}
+    columns = ", ".join(f'"{c}"' for (c,) in db.session.execute(text("""SELECT attname FROM pg_attribute
+        WHERE attrelid = to_regclass(:t) AND attnum > 0 AND NOT attisdropped AND attgenerated = '' ORDER BY attnum"""), {"t": table}) if c in saved)
+    db.session.execute(text(f"INSERT INTO {table} ({columns}) SELECT {columns} FROM json_populate_recordset(NULL::{table}, CAST(:rows AS json))"),
+                       {"rows": json.dumps(rows)})
+
+
+def _put_on_credit(vendor_id, record, on_credit, actor):
+    """Owe again what the discard took off this customer's credit balance. Returns the rupees."""
+    kept, params = record["details"]["rows"], {"v": int(vendor_id)}
+    if "credit_correction" in kept:
+        which, params["i"] = "l.id=:i", kept["credit_correction"]
+    else:  # discarded before the correction's id was saved: it was written in the same moment
+        which = "l.description=:d AND l.created_at BETWEEN CAST(:at AS timestamp) - interval '10 seconds' AND :at"
+        params.update(d=f"Discarded by owner: {record['details'].get('reason')}"[:255], at=record["created_at"])
+    taken = db.session.execute(text(f"""SELECT l.account_id, l.amount, l.source_channel FROM monthly_credit_ledgers l
+        JOIN monthly_credit_accounts a ON a.id=l.account_id WHERE a.vendor_id=:v AND l.entry_type='adjustment' AND l.amount < 0
+        AND {which}"""), params).mappings().all() if payments._table("monthly_credit_ledgers") else []
+    if len(taken) > 1 or (on_credit and not taken):
+        raise PaymentError("The credit balance this bill was on could not be found, so it can't be added back. Correct the balance in Gamer credit instead.", 409)
+    if not taken:
+        return 0
+    amount, now = -float(taken[0]["amount"]), datetime.utcnow()
+    db.session.execute(text("""UPDATE monthly_credit_accounts SET updated_at=:now,
+        outstanding_amount=round((outstanding_amount + :x)::numeric, 2) WHERE id=:a"""), {"x": amount, "a": taken[0]["account_id"], "now": now})
+    db.session.execute(text("""INSERT INTO monthly_credit_ledgers(account_id, entry_type, amount, description, booked_date, due_date,
+        source_channel, staff_id, staff_name, created_at) VALUES (:a, 'adjustment', :x, :d, :day, :day, :src, :sid, :sn, :now)"""), {
+        "a": taken[0]["account_id"], "x": amount, "d": "Discarded bill added back by owner", "day": (now + IST).date(),
+        "src": taken[0]["source_channel"], "sid": str(actor["staff_id"])[:100], "sn": actor["staff_name"], "now": now})
+    return amount
+
+
+def restore(vendor_id, discard_id, actor):
+    """Put a discarded bill back exactly as it was: same rows, ids, dates and amounts."""
+    missing = PaymentError("This discarded entry was not found. Refresh the list.", 404)
+    if not payments._table("cafe_activity_audit"):
+        raise missing
+    payments._lock(vendor_id)
+    params = {"v": int(vendor_id), "a": AUDIT_ACTION, "i": discard_id}
+    find = "SELECT id, actor_name, created_at, details FROM cafe_activity_audit WHERE vendor_id=:v AND action=:a AND id=:i"
+    record = db.session.execute(text(find), params).mappings().first()
+    if not record:
+        raise missing
+    if not db.session.execute(text(f"{find} AND {NOT_RESTORED}"), params).first():
+        raise PaymentError("This entry was already added back. Refresh the list.", 409)
+    details = record["details"]
+    kept, booking_id = details.get("rows") or {}, details.get("booking_id")
+    rows = kept.get("transactions") or []
+    if not rows:
+        raise PaymentError("This entry has no saved copy, so it can't be added back.", 409)
+    if booking_id:
+        if not db.session.execute(text("SELECT 1 FROM bookings WHERE id=:b"), {"b": booking_id}).scalar():
+            raise PaymentError("The booking for this entry no longer exists, so it can't be added back.", 409)
+        if payments._load("vendor_id=:v AND booking_id=:b", v=int(vendor_id), b=booking_id):
+            raise PaymentError(f"Booking #{booking_id} has a newer payment in Transactions. Discard that one first, or both would be counted.", 409)
+    try:
+        for table in ("transactions", "desk_meal_sales", "meal_returns"):
+            _put_back(table, kept.get(table))
+    except IntegrityError:
+        raise PaymentError("Something this entry belongs to was changed or entered again since, so it can't be added back.", 409)
+    for table, column, key in (("meal_returns", "refund_transaction_id", "refund_links"), ("monthly_credit_ledgers", "transaction_id", "credit_links")):
+        for row_id, transaction_id in kept.get(key) or []:
+            db.session.execute(text(f"UPDATE {table} SET {column}=:t WHERE id=:i AND {column} IS NULL"), {"t": transaction_id, "i": row_id})
+    on_credit = any(payments.CREDIT in (mode_of(r), str(r.get("payment_use_case") or "").strip().lower()) for r in rows)
+    credit = _put_on_credit(vendor_id, record, on_credit, actor)
+    _log(vendor_id, actor, RESTORED, {"discard_id": record["id"], "booking_id": booking_id, "customer": details.get("customer"),
+                                      "amount": details.get("amount"), "reason": details.get("reason")})
+    db.session.expire_all()
+    return {"transaction_ids": [r["id"] for r in rows], "booking_id": booking_id, "customer": details.get("customer"),
+            "amount": (details.get("amount") or 0) / 100, "credit": credit}
 
 
 def _entry(record):
@@ -219,10 +309,10 @@ def _entry(record):
 
 
 def discarded(vendor_id, search="", page=1, size=50):
-    """Every bill the owner discarded, newest first."""
+    """Every bill the owner discarded and has not added back, newest first."""
     if not payments._table("cafe_activity_audit"):
         return {"items": [], "total": 0, "total_amount": 0, "page": 1, "page_size": size}
-    where, params = "vendor_id=:v AND action=:a", {"v": int(vendor_id), "a": AUDIT_ACTION}
+    where, params = f"vendor_id=:v AND action=:a AND {NOT_RESTORED}", {"v": int(vendor_id), "a": AUDIT_ACTION}
     if search:
         params["q"] = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         where += """ AND (details->>'customer' ILIKE :q OR details->>'reason' ILIKE :q OR details->>'booking_id' ILIKE :q
