@@ -602,7 +602,11 @@ def test_support_hears_about_paid_food_that_was_not_added(shop, food, alerts):
 
 def test_my_bookings_keeps_the_day_of_play_after_food_was_added_today(shop, food):
     b = shop.book(10)
+    assert shop.client.get("/api/users/bookings", headers=shop.headers()).json[0]["extra_services"] == []
     assert food.add(b, later=True).status_code == 200
+    # Seen at once, not when the list's cache runs out.
+    assert [x["name"] for x in shop.client.get("/api/users/bookings", headers=shop.headers()).json[0]["extra_services"]] == ["Fries"]
+    shop.bc._READ_MICROCACHE.clear()
     shop.run("UPDATE transactions SET created_at='2020-01-01' WHERE booking_type='booking'"); shop.db.session.commit()
     row, = shop.client.get("/api/users/bookings", headers=shop.headers()).json
     assert row["book_date"] == shop.day.isoformat()

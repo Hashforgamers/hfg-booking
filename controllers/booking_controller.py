@@ -10394,6 +10394,7 @@ def add_meals_to_booking(booking_id):
         # Commit database changes first
         db.session.commit()
         current_app.logger.info(f"✅ Database changes committed for booking {booking_id}")
+        _invalidate_user_bookings_cache(booking.user_id)
 
         # Emit a payment update event for realtime dashboards.
         socketio = current_app.extensions.get('socketio')
