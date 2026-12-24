@@ -92,8 +92,10 @@ class BookingService:
                 s.start_time,
                 s.end_time,
                 tx.booked_date,
-                b.squad_details
+                b.squad_details,
+                ac.access_code
             FROM bookings b
+            LEFT JOIN access_booking_codes ac ON ac.id = b.access_code_id
             LEFT JOIN available_games ag ON ag.id = b.game_id
             LEFT JOIN slots s ON s.id = b.slot_id
             LEFT JOIN LATERAL (
@@ -120,19 +122,33 @@ class BookingService:
             current_app.logger.exception("Booking window/delay lookup failed")
             timing = {}
 
+        extras = {}
+        if rows:
+            for extra in db.session.execute(text("""
+                SELECT bes.booking_id, m.id, m.name, bes.unit_price, bes.quantity, bes.total_price
+                FROM booking_extra_services bes JOIN extra_service_menus m ON m.id = bes.menu_item_id
+                WHERE bes.booking_id = ANY(:ids) ORDER BY bes.id
+            """), {"ids": [int(row["booking_id"]) for row in rows]}).mappings():
+                extras.setdefault(int(extra["booking_id"]), []).append({
+                    "id": int(extra["id"]), "name": extra["name"], "price": float(extra["unit_price"] or 0),
+                    "quantity": int(extra["quantity"] or 0), "total_price": float(extra["total_price"] or 0),
+                    "images": [],
+                })
+
         payload = []
         for row in rows:
+            slot_date = _compact_slot_date(row["booked_date"], row["squad_details"])
             item = {
                 "booking_id": int(row["booking_id"]),
                 "user_id": int(row["user_id"]),
                 "status": row["status"],
                 "booking_mode": row["booking_mode"] or "regular",
-                "access_code": None,
-                "book_date": row["booked_date"].isoformat() if row["booked_date"] else None,
-                "slot_date": _compact_slot_date(row["booked_date"], row["squad_details"]),
+                "access_code": row["access_code"],
+                "book_date": slot_date,
+                "slot_date": slot_date,
                 "created_at": row["created_at"].isoformat() if row["created_at"] else None,
                 "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
-                "extra_services": [],
+                "extra_services": extras.get(int(row["booking_id"]), []),
                 "squad_details": {},
                 "squad_members": [],
             }

@@ -6,7 +6,7 @@ from services.slot_capacity import booking_units
 from flask_socketio import emit
 from db.extensions import db
 from sqlalchemy.sql import text, bindparam
-from sqlalchemy import func, tuple_
+from sqlalchemy import and_, func, or_, tuple_
 from datetime import datetime, timedelta
 from models.availableGame import AvailableGame
 from models.booking import Booking
@@ -391,6 +391,22 @@ def _load_booking_counts(vendor_id, game_ids, formatted_dates):
         .all()
     )
 
+    # Holds waiting for payment or for the cafe's answer have no transaction yet.
+    # Leaving them out made the listing "repair" their console back into sale.
+    from services.app_checkout import HOLD_GRACE_SECONDS, HOLD_SECONDS
+    held_since = datetime.now(timezone("UTC")) - timedelta(seconds=HOLD_SECONDS + HOLD_GRACE_SECONDS)
+    status = func.lower(func.coalesce(Booking.status, ""))
+    holds = (
+        db.session.query(Booking.slot_id, Booking.squad_details)
+        .filter(
+            Booking.game_id.in_(game_ids),
+            Booking.slot_id.isnot(None),
+            or_(status == "pending_acceptance", and_(status == "pending_verified", Booking.created_at >= held_since)),
+            ~db.session.query(Transaction.id).filter(Transaction.booking_id == Booking.id).exists(),
+        )
+        .all()
+    )
+
     # Later adjustments (waive-off, extra time, meals) are dated the day they
     # are recorded. They must not move an old booking onto that day's slot.
     play_dates = {}
@@ -419,6 +435,11 @@ def _load_booking_counts(vendor_id, game_ids, formatted_dates):
         except (TypeError, ValueError):
             units = 1
         out[key] = out.get(key, 0) + units
+    for hold in holds:
+        play_date = _booking_play_date(hold.squad_details)
+        if play_date and play_date.isoformat() in formatted_dates:
+            key = (int(hold.slot_id), play_date.isoformat())
+            out[key] = out.get(key, 0) + booking_units(hold.squad_details)
     return out
 
 

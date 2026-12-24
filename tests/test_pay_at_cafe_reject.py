@@ -58,6 +58,7 @@ class RejectPayAtCafeTests(unittest.TestCase):
             resolve_booking_booked_date=lambda b: date(2026, 11, 27),
             _release_slot_for_booking=release,
             _invalidate_pay_at_cafe_vendor_cache=Mock(),
+            _invalidate_user_bookings_cache=Mock(),
             _log_pay_at_cafe_action=Mock(),
             emit_booking_event=emit_booking,
             reject_booking_mail=mail,
