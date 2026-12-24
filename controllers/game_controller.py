@@ -9,6 +9,7 @@ from datetime import datetime
 from flask_cors import cross_origin
 import time
 import os
+import pytz
 from threading import Lock
 from sqlalchemy import func
 from services.console_catalog_service import (
@@ -61,7 +62,7 @@ def get_all_games():
 def get_games_by_vendor_id(vendor_id):
     started_at = time.perf_counter()
     now = time.time()
-    today_dt = datetime.now()
+    today_dt = datetime.now(pytz.timezone("Asia/Kolkata"))  # the cafes' day, not the server's
     cache_key = f"{vendor_id}:{today_dt.date().isoformat()}"
     cached_payload = _games_cache_get(cache_key, now)
     if cached_payload is not None:

@@ -2,7 +2,7 @@ from services.legacy_pass_checkout import pass_order_auth, is_legacy_pass_reques
 from flask import Blueprint, request, jsonify, current_app, g,  make_response
 from services.booking_service import BookingService
 from services.desk_payments import refund_shares, split_rows
-from services.cafe_payment_policy import PLATFORM_PURPOSES, cafe_context_required
+from services.cafe_payment_policy import PLATFORM_PURPOSES, SELF_ORDERING_OFF_MESSAGE, cafe_context_required
 from db.extensions import db
 from models.slot import Slot
 from models.booking import Booking
@@ -88,7 +88,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from services.security import auth_required_self
 from services.vendor_access import require_vendor_permission, internal_booking_headers
-from services import app_checkout, payment_alerts
+from services import app_checkout, gamer_food_orders, payment_alerts
 from services.slot_capacity import booking_units
 
 from utils.realtime import build_booking_event_payload
@@ -2901,6 +2901,11 @@ def create_order():
         return jsonify({"error": "amount must be a positive integer in paise"}), 400
     if amount <= 0 or str(currency).upper() != "INR":
         return jsonify({"error": "only positive INR orders are supported"}), 400
+    meal_booking_id = getattr(g, 'meal_booking_id', None)
+    if meal_booking_id:
+        refused = gamer_food_orders.refusal(g.auth_user_id, meal_booking_id)
+        if refused:
+            return jsonify(message=refused[0], code=refused[1]), refused[2]
     # Do not let client-controlled receipts/notes be used as booking evidence.
     legacy_pass = is_legacy_pass_request(data)
     receipt = f"pass_{uuid.uuid4().hex}" if legacy_pass else f"bk_{int(g.auth_user_id)}_{uuid.uuid4().hex[:24]}"
@@ -2932,10 +2937,16 @@ def create_order():
         payload['notes']['purpose'] = 'pass_purchase'
     elif getattr(g, 'platform_order_purpose', None):
         payload['notes']['purpose'] = g.platform_order_purpose
+    elif meal_booking_id:
+        payload['notes']['purpose'] = gamer_food_orders.MEAL_PURPOSE
+        payload['notes']['booking_id'] = str(meal_booking_id)
 
     response = requests.post("https://api.razorpay.com/v1/orders", headers=headers, json=payload, timeout=10)
 
     if response.ok:
+        if meal_booking_id:
+            gamer_food_orders.remember_order(response.json()['id'], g.auth_user_id, meal_booking_id, amount)
+            payment_alerts.watch_food_order(response.json()['id'])
         return jsonify(response.json()), 200
 
     # For production, just forward the error status and message from Razorpay without exposing internal details
@@ -2995,7 +3006,7 @@ def capture_payment():
             return jsonify({"message": "Payment order does not belong to this user"}), 403
 
         if (getattr(g, 'require_platform_order', False)
-                and (order.get('notes') or {}).get('purpose') not in PLATFORM_PURPOSES
+                and (order.get('notes') or {}).get('purpose') not in (*PLATFORM_PURPOSES, gamer_food_orders.MEAL_PURPOSE)
                 and not ((order.get('notes') or {}).get('purpose') == 'pass_purchase'
                          and (order.get('notes') or {}).get('cafe_pass_id'))):
             return cafe_context_required()
@@ -3905,6 +3916,8 @@ def confirm_booking():
                     order = razorpay_client.order.fetch(payment.get("order_id"))
                     if (order.get('notes') or {}).get('purpose') == 'pass_purchase':
                         return jsonify(message='Use this payment to complete its pass purchase'), 400
+                    if (order.get('notes') or {}).get('purpose') == gamer_food_orders.MEAL_PURPOSE:
+                        return jsonify(message='This payment was for food, not for a booking'), 400
                     if (order.get('notes') or {}).get('purpose') in PLATFORM_PURPOSES:
                         return jsonify(message='Platform payments cannot be used for a booking'), 400
                     owner_note = (order.get("notes") or {}).get("user_id") or (payment.get("notes") or {}).get("user_id")
@@ -10114,6 +10127,15 @@ def add_meals_to_booking(booking_id):
     try:
         current_app.logger.info(f"Adding meals to booking {booking_id}")
         data = request.get_json(silent=True) or {}
+        gamer_id, refused = gamer_food_orders.signed_in_gamer(
+            _safe_decode_jwt_claims((request.headers.get("Authorization") or "").removeprefix("Bearer ").strip()))
+        if refused is not None:
+            return refused
+        pay_later = bool(data.get("settle_on_release", True))
+        if gamer_id:
+            refused = gamer_food_orders.refusal(gamer_id, booking_id)
+            if refused:
+                return jsonify(success=False, message=refused[0], code=refused[1]), refused[2]
         
         # Get meals from request
         meals = data.get("meals", [])
@@ -10146,6 +10168,8 @@ def add_meals_to_booking(booking_id):
             return jsonify({"success": False, "message": "Game not found"}), 404
         
         vendor_id = available_game.vendor_id
+        if gamer_id and pay_later and not gamer_food_orders.cafe_takes_orders(vendor_id):
+            return jsonify(success=False, message=SELF_ORDERING_OFF_MESSAGE, code="food_ordering_off"), 403
         vendor = db.session.query(Vendor).filter_by(id=vendor_id).first()
         current_app.logger.info(f"Adding meals to booking {booking_id} for vendor {vendor_id}")
         
@@ -10236,6 +10260,16 @@ def add_meals_to_booking(booking_id):
             
             current_app.logger.info(f"Adding meal: {menu_item.name} x {quantity} = ₹{item_total}")
         
+        # A gamer paying now has already paid through the gateway, whatever label the app sent.
+        gamer_payment_id = None
+        if gamer_id and not pay_later and total_meals_cost > 0:
+            gamer_payment_id = gamer_food_orders.claim_payment(gamer_id, booking_id, float(total_meals_cost))
+            if not gamer_payment_id:
+                db.session.rollback()
+                current_app.logger.error("add_meals.payment_not_found booking_id=%s total=%s", booking_id, total_meals_cost)
+                return jsonify(success=False, code="food_payment_not_found",
+                               message="We could not find a payment for this food. If you paid, Hash support will refund it."), 409
+
         # Create booking extra services for the existing booking
         for meal_detail in meal_details:
             _consume_menu_stock(meal_detail['menu_item'], int(meal_detail['quantity'] or 0))
@@ -10278,11 +10312,13 @@ def add_meals_to_booking(booking_id):
             updated_squad_details["member_meal_ledger"] = ledger
             booking.squad_details = updated_squad_details
         
-        actor = resolve_transaction_actor(request, default_source="dashboard")
+        actor = resolve_transaction_actor(request, default_source="app" if gamer_id else "dashboard")
         # Default behavior for in-session meal additions:
         # keep transaction pending and settle at end of session from Extra Payment overlay.
-        settle_on_release = bool(data.get("settle_on_release", True))
+        settle_on_release = pay_later
         requested_mode = str(data.get("mode_of_payment") or "pending").strip().lower()
+        if gamer_id and not settle_on_release:
+            requested_mode = "payment_gateway" if gamer_payment_id else "free"
         if not settle_on_release and requested_mode in {"", "pending"}:
             return jsonify({
                 "success": False,
@@ -10306,7 +10342,7 @@ def add_meals_to_booking(booking_id):
         # A session billed with a cafe membership gets the plan's food % on food added later too.
         member_food_discount = 0.0
         booked_membership = (booking.squad_details or {}).get("membership") if isinstance(booking.squad_details, dict) else None
-        if booked_membership and total_meals_cost > 0:
+        if booked_membership and total_meals_cost > 0 and not gamer_payment_id:
             from services.memberships import rupees
             member_food_discount = float(min(
                 rupees(total_meals_cost),
@@ -10315,7 +10351,8 @@ def add_meals_to_booking(booking_id):
         meals_payable = max(float(total_meals_cost) - member_food_discount, 0.0)
         gst = calculate_gst_breakdown(vendor_id, meals_payable)
         
-        app_fee_amount = resolve_app_fee_amount(
+        # Food settled at the cafe carries no app fee, whoever ordered it.
+        app_fee_amount = 0.0 if gamer_id and settle_on_release else resolve_app_fee_amount(
             meals_payable,
             data,
             source_channel=actor["source_channel"],
@@ -10350,6 +10387,7 @@ def add_meals_to_booking(booking_id):
             sgst_amount=gst["sgst_amount"],
             igst_amount=gst["igst_amount"],
             total_with_tax=gst["total_with_tax"],
+            reference_id=gamer_payment_id,
         )
         db.session.add(additional_transaction)
         

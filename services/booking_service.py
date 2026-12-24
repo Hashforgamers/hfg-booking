@@ -46,6 +46,22 @@ def _compact_slot_date(transaction_date, squad_details):
     return None
 
 
+def _cafe_addresses(vendor_ids):
+    if not vendor_ids:
+        return {}
+    try:
+        rows = db.session.execute(text("""
+            SELECT parent_id, "addressLine1", "addressLine2", state, pincode FROM physical_address
+            WHERE parent_type = 'vendor' AND is_active AND parent_id = ANY(:ids) ORDER BY id
+        """), {"ids": sorted(vendor_ids)}).all()
+    except Exception:
+        # The address is extra info: never fail the booking list over it.
+        db.session.rollback()
+        current_app.logger.exception("Cafe address lookup failed")
+        return {}
+    return {row[0]: ", ".join(str(part).strip() for part in row[1:] if str(part or "").strip()) for row in rows}
+
+
 class BookingService:
     socketio = None  # Placeholder for the socketio instance
 
@@ -88,6 +104,7 @@ class BookingService:
                 ag.vendor_id,
                 ag.game_name,
                 ag.single_slot_price,
+                COALESCE(NULLIF(trim(v.display_name), ''), v.cafe_name) AS cafe_name,
                 s.id AS slot_id,
                 s.start_time,
                 s.end_time,
@@ -102,9 +119,13 @@ class BookingService:
                 SELECT t.booked_date
                 FROM transactions t
                 WHERE t.booking_id = b.id
-                ORDER BY t.created_at DESC NULLS LAST, t.id DESC
+                -- Food, refunds and fees are dated the day they happened, not the day of play.
+                ORDER BY (t.booking_type IN ('additional_meals', 'meal_return', 'extra', 'cancellation_fee',
+                                             'no_show_refund', 'no_show_writeoff', 'settlement_waive_off')),
+                         t.created_at DESC NULLS LAST, t.id DESC
                 LIMIT 1
             ) tx ON TRUE
+            LEFT JOIN vendors v ON v.id = ag.vendor_id
             WHERE b.user_id = :user_id
             ORDER BY b.created_at DESC
             LIMIT :limit
@@ -135,6 +156,7 @@ class BookingService:
                     "images": [],
                 })
 
+        addresses = _cafe_addresses({int(row["vendor_id"]) for row in rows if row["vendor_id"] is not None})
         payload = []
         for row in rows:
             slot_date = _compact_slot_date(row["booked_date"], row["squad_details"])
@@ -156,12 +178,16 @@ class BookingService:
             if row["slot_id"] is not None:
                 item["slot"] = {
                     "slot_id": int(row["slot_id"]),
+                    # Never null: the app would print "Mumbai" instead.
+                    "location": addresses.get(row["vendor_id"], ""),
                     "gaming_type_id": {
                         "game_id": int(row["game_id"]) if row["game_id"] is not None else None,
                         "vendor_id": int(row["vendor_id"]) if row["vendor_id"] is not None else None,
                         "game_name": row["game_name"],
                         "single_slot_price": row["single_slot_price"],
-                        "cafe_name": None,
+                        # The app reads a map here, as in the full payload.
+                        "cafe_name": {"id": int(row["vendor_id"]), "cafe_name": row["cafe_name"]}
+                                     if row["vendor_id"] is not None else None,
                     },
                     "time": {
                         "start_time": str(row["start_time"]) if row["start_time"] else None,

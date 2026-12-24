@@ -3,10 +3,12 @@ from flask import g, request, jsonify
 from sqlalchemy import text
 from services.legacy_pass_checkout import is_legacy_pass_request
 from db.extensions import db
+from services import gamer_food_orders
 from services.payment_methods import canonical_method, require_method
 
 
 PLATFORM_PURPOSES = ('wallet_topup', 'game_pass', 'tournament_entry')
+SELF_ORDERING_OFF_MESSAGE = "This cafe doesn't take food orders from the app. Please order at the counter."
 SEPARATE_FOOD_CHECKOUT_MESSAGE = (
     "Food at this cafe is set to be paid to a separate food vendor, so it can't go on the gaming bill. "
     "To add food to bills, go to Settings \u2192 Payments \u2192 Food payment collection and choose 'Cafe collects payment'."
@@ -58,7 +60,8 @@ def enforce_cafe_payment_policy():
         row = db.session.execute(text('SELECT vendor_id FROM available_games WHERE id=:id'), {'id':game_id}).first()
         if row:
             vendor_ids.add(row[0])
-    booking_ids = body.get('booking_id') or args.get('booking_id')
+    g.meal_booking_id = gamer_food_orders.order_booking_id(body) if endpoint == 'create_order' else None
+    booking_ids = g.meal_booking_id or body.get('booking_id') or args.get('booking_id')
     if booking_ids:
         booking_ids = booking_ids if isinstance(booking_ids, list) else [booking_ids]
         for bid in booking_ids:
@@ -66,7 +69,7 @@ def enforce_cafe_payment_policy():
             if row:
                 vendor_ids.add(row[0])
     if endpoint in {'create_order', 'generate_payment_link', 'capture_payment'} and not vendor_ids:
-        if not any(key in body for key in ('vendor_id', 'game_id', 'booking_id', 'cafe_pass_id')):
+        if not g.meal_booking_id and not any(key in body for key in ('vendor_id', 'game_id', 'booking_id', 'cafe_pass_id')):
             if endpoint == 'create_order':
                 g.platform_order_purpose = platform_order_purpose(body)
                 if g.platform_order_purpose:
@@ -91,10 +94,12 @@ def enforce_cafe_payment_policy():
             except ValueError as error:
                 return jsonify(message=str(error), code='payment_method_disabled'), 403
         row = db.session.execute(text('SELECT settings FROM cafe_payment_policies WHERE vendor_id=:vid'), {'vid':vid}).first()
-        if row and endpoint in food:
+        if row and (endpoint in food or g.meal_booking_id):
             settings = row[0]
             # food_ordering only governs gamer self-ordering; staff may still bill food
             # unless a separate food vendor collects payment directly.
             if (settings or {}).get('food_collection') == 'vendor':
                 return jsonify(message=SEPARATE_FOOD_CHECKOUT_MESSAGE, code='separate_food_checkout'), 403
+            if g.meal_booking_id and (settings or {}).get('food_ordering') is False:
+                return jsonify(message=SELF_ORDERING_OFF_MESSAGE, code='food_ordering_off'), 403
     return None
