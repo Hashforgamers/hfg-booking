@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import jwt
 import pytest
+from sqlalchemy import text
 
 from test_admin_bookings_db import env  # noqa: F401  (fixture)
 
@@ -387,8 +388,15 @@ def test_my_bookings_show_the_new_booking_with_its_code_and_food(shop):
     # The app reads these into Dart doubles: a bare 100 would crash its list.
     raw = shop.client.get("/api/users/bookings", headers=shop.headers()).get_data(as_text=True).replace(" ", "")
     assert '"price":100.0' in raw and '"total_price":100.0' in raw
+    assert row["slot"]["location"] == ""                      # null would show as "Mumbai"
+    shop.run("""CREATE TABLE physical_address(id serial, parent_id int, parent_type text, "addressLine1" text, "addressLine2" text,
+        state text, pincode text, is_active boolean)""")
+    shop.run("INSERT INTO physical_address VALUES(1,1,'vendor','12 Link Road','','Karnataka','560001',true)"); shop.db.session.commit()
+    shop.bc._READ_MICROCACHE.clear()
+    row, = shop.client.get("/api/users/bookings", headers=shop.headers()).json
+    assert row["slot"]["location"] == "12 Link Road, Karnataka, 560001"
     # The app casts cafe_name to a map; a string would crash its booking list.
-    assert row["slot"]["gaming_type_id"]["cafe_name"] is None
+    assert row["slot"]["gaming_type_id"]["cafe_name"]["cafe_name"] == "Cafe 1"
 
 
 # --- paid but not booked ------------------------------------------------------
@@ -399,7 +407,7 @@ def alerts(shop, monkeypatch):
     jobs, mails = {}, []
 
     def enqueue_in(delay, func, *args, job_id=None, **_):
-        if func is payment_alerts.alert_if_not_booked:
+        if func in (payment_alerts.alert_if_not_booked, payment_alerts.alert_if_food_not_added):
             jobs[job_id] = lambda: func(*args)
     monkeypatch.setitem(shop.app.extensions, "scheduler", SimpleNamespace(enqueue_in=enqueue_in))
     monkeypatch.setattr(mail_service, "send_email", lambda subject, to, body, html_fragment=None: mails.append((subject, to, html_fragment)))
@@ -450,3 +458,171 @@ def test_a_broken_queue_does_not_stop_a_paid_booking(shop, monkeypatch):
         raise ConnectionError("redis")
     monkeypatch.setitem(shop.app.extensions, "scheduler", SimpleNamespace(enqueue_in=down))
     assert shop.confirm(b, payment_id=shop.paid(10000)).status_code == 200
+
+
+# --- food for a booking the gamer already has ---------------------------------
+
+@pytest.fixture
+def food(shop, monkeypatch):
+    """The app's own requests: BookingFoodOrderService._collectMealPayment and addMealsToBooking."""
+    from services import gamer_food_orders
+    orders = {}
+
+    def open_order(url, headers=None, json=None, timeout=None):
+        order = {**json, "id": f"order_f{len(orders) + 1}", "payments": []}
+        orders[order["id"]] = order
+        return SimpleNamespace(ok=True, status_code=200, json=lambda: {k: v for k, v in order.items() if k != "payments"})
+    monkeypatch.setattr(shop.bc.requests, "post", open_order)
+    gateway = SimpleNamespace(order=SimpleNamespace(payments=lambda oid: {"items": orders[oid]["payments"]}, fetch=lambda oid: orders[oid]),
+                              payment=SimpleNamespace(fetch=lambda pid: next(p for o in orders.values() for p in o["payments"] if p["id"] == pid)))
+    monkeypatch.setattr(gamer_food_orders.razorpay, "Client", lambda **_: gateway)
+    from services import mail_service
+    monkeypatch.setattr(mail_service, "meals_added_mail", lambda **_: None)
+    shop.app.config["RAZORPAY_KEY_SECRET"] = "secret"
+
+    def order(booking, paise=10000, user=5, **extra):
+        return shop.post("/api/create_order", {"amount": paise, "currency": "INR", "receipt": f"meal_{booking}_1793683967098", **extra}, user)
+
+    def pay(order_id, **more):
+        orders[order_id]["payments"].append({"id": "pay_" + order_id, "order_id": order_id, "status": "captured", "currency": "INR",
+                                             "amount": orders[order_id]["amount"], **more})
+
+    def add(booking, qty=1, user=5, mode="upi", later=False):
+        return shop.post(f"/api/booking/{booking}/add-meals", {"meals": [{"menu_item_id": 1, "quantity": qty}],
+                                                               "settle_on_release": later, "mode_of_payment": "pending" if later else mode}, user)
+
+    def capture(order_id):
+        sign = hmac.new(b"secret", f"{order_id}|pay_{order_id}".encode(), hashlib.sha256).hexdigest()
+        return shop.post("/api/capture_payment", {"razorpay_payment_id": f"pay_{order_id}", "razorpay_order_id": order_id,
+                                                  "razorpay_signature": sign})
+    bill = lambda: shop.db.session.execute(text("""SELECT mode_of_payment, payment_use_case, settlement_status, source_channel, amount,
+        reference_id FROM transactions WHERE booking_type='additional_meals'""")).all()
+    return SimpleNamespace(orders=orders, order=order, pay=pay, add=add, capture=capture, bill=bill)
+
+
+@pytest.mark.parametrize("mode", ["upi", "card", "credit"])
+def test_food_paid_in_the_app_is_added_once_as_an_online_payment(shop, food, mode):
+    b = shop.book(10)
+    r = food.order(b)
+    assert r.status_code == 200, r.json
+    assert r.json["notes"]["purpose"] == "booking_meal" and r.json["notes"]["booking_id"] == str(b)
+    food.pay(r.json["id"])
+    assert food.capture(r.json["id"]).status_code == 200
+    r = food.add(b, mode=mode)
+    assert r.status_code == 200, r.json
+    assert food.bill() == [("payment_gateway", "payment_gateway", "completed", "app", 100.0, "pay_order_f1")]
+    # The same payment does not buy a second plate.
+    r = food.add(b, mode=mode)
+    assert r.status_code == 409 and r.json["code"] == "food_payment_not_found" and len(food.bill()) == 1
+
+
+def test_food_paid_in_the_app_is_added_when_its_capture_call_was_lost(shop, food):
+    b = shop.book(10)
+    food.pay(food.order(b).json["id"])
+    assert food.add(b).status_code == 200
+
+
+def test_food_is_not_added_unpaid_or_underpaid(shop, food):
+    b = shop.book(10)
+    oid = food.order(b).json["id"]
+    assert food.add(b).status_code == 409                       # opened, not paid
+    food.pay(oid, status="failed")
+    assert food.add(b).status_code == 409
+    food.pay(oid)
+    assert food.add(b, qty=2).status_code == 409                # paid for one, asks for two
+    assert not food.bill() and shop.one("SELECT count(*) FROM booking_extra_services") == 0
+
+
+def test_a_food_payment_cannot_pay_for_a_booking(shop, food, monkeypatch):
+    b = shop.book(10)
+    oid = food.order(b).json["id"]
+    food.pay(oid)
+    held = shop.ids(shop.hold([111]))
+    assert shop.confirm(held, payment_id=f"pay_{oid}").status_code == 400
+    assert shop.status(held[0]) == "pending_verified"
+
+
+def test_a_food_order_needs_the_gamers_own_open_booking(shop, food):
+    b, gone, held = shop.book(10), shop.book(11, status="cancelled"), shop.ids(shop.hold([112]))[0]
+    past = shop.book(9, day=shop.tomorrow - timedelta(days=2))
+    for booking, user, status, code in ((b, 6, 403, "not_your_booking"), (gone, 5, 409, "booking_over"),
+                                        (held, 5, 409, "booking_not_confirmed"), (past, 5, 409, "booking_over")):
+        for r in (food.order(booking, user=user), food.add(booking, user=user), food.add(booking, user=user, later=True)):
+            assert (r.status_code, r.json["code"]) == (status, code), (booking, r.json)
+    assert not food.orders and not food.bill()
+
+
+def test_food_in_a_running_session_goes_on_the_bill(shop, food):
+    b = shop.book(9, day=shop.tomorrow - timedelta(days=2), status="checked_in", desk="current")
+    r = food.add(b, later=True)
+    assert r.status_code == 200, r.json
+    assert food.bill() == [("pending", "pay_at_cafe", "pending", "app", 100.0, None)]
+    assert shop.one("SELECT app_fee_amount FROM transactions WHERE booking_type='additional_meals'") == 0
+    assert r.json["payment_status"]["amount_due"] == 100
+
+
+def test_a_cafe_can_switch_app_food_orders_off_and_staff_still_bill_food(shop, food):
+    b = shop.book(10)
+    shop.run("INSERT INTO cafe_payment_policies VALUES(1, '{\"food_ordering\": false, \"food_collection\": \"cafe\"}')")
+    shop.db.session.commit()
+    for r in (food.order(b), food.add(b, later=True)):
+        assert r.status_code == 403 and r.json["code"] == "food_ordering_off", r.json
+    now = int(datetime.now(timezone.utc).timestamp())
+    staff = jwt.encode({"staff": {"id": 1, "name": "Desk"}, "vendor_id": 1, "iat": now, "exp": now + 600}, "s" * 40, algorithm="HS256")
+    for headers in ({"Authorization": f"Bearer {staff}"}, {}):
+        r = shop.client.post(f"/api/booking/{b}/add-meals", headers=headers,
+                             json={"meals": [{"menu_item_id": 1, "quantity": 1}], "settle_on_release": False, "mode_of_payment": "upi"})
+        assert r.status_code == 200, r.json
+    shop.db.session.rollback()
+    assert [(t[0], t[3]) for t in food.bill()] == [("upi", "dashboard")] * 2
+
+
+def test_an_expired_gamer_token_cannot_order_as_nobody(shop, food):
+    b = shop.book(10)
+    old = jwt.encode({"uuid": "6", "iat": 1, "exp": 2}, "s" * 40, algorithm="HS256")
+    r = shop.client.post(f"/api/booking/{b}/add-meals", headers={"Authorization": f"Bearer {old}"},
+                         json={"meals": [{"menu_item_id": 1, "quantity": 1}]})
+    assert r.status_code == 401 and not food.bill()
+
+
+def test_support_hears_about_paid_food_that_was_not_added(shop, food, alerts):
+    b = shop.book(10)
+    unpaid, lost, added = (food.order(b).json["id"] for _ in range(3))
+    food.pay(lost)
+    alerts.jobs[f"paid-no-food-{unpaid}"]()
+    assert not alerts.mails
+    alerts.jobs[f"paid-no-food-{lost}"]()
+    (subject, _, page), = alerts.mails
+    assert f"pay_{lost}" in subject and "food" in page and f"Booking #{b}" in page and "\u20b9100.00" in page
+    food.pay(added)
+    assert food.add(b).status_code == 200
+    alerts.jobs[f"paid-no-food-{added}"]()
+    assert len(alerts.mails) == 1
+
+
+def test_my_bookings_keeps_the_day_of_play_after_food_was_added_today(shop, food):
+    b = shop.book(10)
+    assert shop.client.get("/api/users/bookings", headers=shop.headers()).json[0]["extra_services"] == []
+    assert food.add(b, later=True).status_code == 200
+    # Seen at once, not when the list's cache runs out.
+    assert [x["name"] for x in shop.client.get("/api/users/bookings", headers=shop.headers()).json[0]["extra_services"]] == ["Fries"]
+    shop.bc._READ_MICROCACHE.clear()
+    shop.run("UPDATE transactions SET created_at='2020-01-01' WHERE booking_type='booking'"); shop.db.session.commit()
+    row, = shop.client.get("/api/users/bookings", headers=shop.headers()).json
+    assert row["book_date"] == shop.day.isoformat()
+
+
+def test_the_consoles_list_uses_the_cafes_day(shop, monkeypatch):
+    from controllers import game_controller
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):                                  # Monday 20:00 in UTC, Tuesday 01:30 at the cafe
+            return datetime(2026, 12, 21, 20, 0, tzinfo=timezone.utc).astimezone(tz) if tz else datetime(2026, 12, 21, 20, 0)
+    monkeypatch.setattr(game_controller, "datetime", Clock)
+    for day, is_open in (("mon", False), ("tue", True)):
+        shop.fill("opening_days", id=1 if is_open else 2, vendor_id=1, day=day, is_open=is_open)
+    shop.db.session.commit()
+    game_controller._GAMES_BY_VENDOR_CACHE.clear()
+    consoles = shop.client.get("/api/games/vendor/1").json
+    assert "'shop_open': True" in str(consoles) and "'shop_open': False" not in str(consoles)

@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from flask import Flask, current_app, g, jsonify, request
 
-from services import cafe_payment_policy as policy
+from services import cafe_payment_policy as policy, gamer_food_orders
 from services.legacy_pass_checkout import is_legacy_pass_request, is_legacy_pass_order, LEGACY_PASS_VERSION
 
 
