@@ -5,6 +5,7 @@ from db.extensions import db
 from models.booking import Booking
 from models.transaction import Transaction
 from services.booking_details import details_payload
+from services import player_payments
 from services.session_players import session_players
 from services.vendor_access import require_vendor_permission
 
@@ -28,6 +29,7 @@ def booking_details(vendor_id, booking_id):
     contact = ContactInfo.query.filter_by(parent_id=user.id, parent_type="user").first() if user else None
     meals = [{"name": e.extra_service_menu.name, "quantity": e.quantity, "total": float(e.total_price)}
              for e in booking.booking_extra_services if e.extra_service_menu]
+    players = session_players(vendor_id, booking)
     payload = details_payload(
         {"id": booking.id, "status": booking.status, "booking_mode": booking.booking_mode,
          "created_at": _iso(booking.created_at), "squad_details": booking.squad_details},
@@ -37,8 +39,9 @@ def booking_details(vendor_id, booking_id):
           "created_at": _iso(t.created_at)} for t in txs],
         {"name": user.name if user else None, "phone": contact.phone if contact else None, "email": contact.email if contact else None},
         meals,
-        players=session_players(vendor_id, booking),
+        players=players,
     )
+    payload["player_payments"] = player_payments.view({booking.id: booking.squad_details}, players)
     db.session.rollback()  # read-only
     response = jsonify(success=True, booking=payload)
     response.headers["Cache-Control"] = "no-store"

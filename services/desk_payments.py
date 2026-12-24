@@ -317,10 +317,28 @@ def _history(vendor_id, key):
                 {"v": int(vendor_id), "a": AUDIT_ACTION, "k": key}).mappings()]
 
 
+def _players(vendor_id, rows):
+    """(the squad's players, who paid what) of a booking; empty for one player or a sale."""
+    from models.booking import Booking
+    from services import player_payments
+    from services.session_players import session_players
+    bookings = [db.session.get(Booking, b) for b in sorted({r["booking_id"] for r in rows if r["booking_id"]})]
+    bookings = [b for b in bookings if b]
+    if not bookings:
+        return [], []
+    players = max((session_players(vendor_id, b) for b in bookings), key=len)
+    if len(players) < 2:
+        return [], []
+    paid_by = [p for p in player_payments.view({b.id: b.squad_details for b in bookings}, players) if p["mode"] != CREDIT]
+    return [{"position": p["position"], "name": p["name"]} for p in players], paid_by
+
+
 def _view(vendor_id, mine, others):
     discount = -sum(line_paise(r) for r in mine if line_paise(r) < 0)
     collected = sum(line_paise(r) for r in mine)
+    players, paid_by = _players(vendor_id, mine)
     return {
+        "players": players, "player_payments": paid_by,
         "transaction_ids": [r["id"] for r in mine],
         "booking_ids": sorted({r["booking_id"] for r in mine if r["booking_id"]}),
         "customer": mine[0]["user_name"],
@@ -370,8 +388,9 @@ def _set_discount(rows, paise):
     return rows
 
 
-def edit(vendor_id, ids, parts, discount, expected, actor, reason=None):
+def edit(vendor_id, ids, parts, discount, expected, actor, reason=None, shares=None):
     """Change how a saved desk payment was collected. ``discount`` in paise, None to keep it.
+    ``shares`` names the squad player behind each amount (services.player_payments).
 
     Dates, shift, items and tax rate stay as they were. Returns the bill as it is now."""
     _lock(vendor_id)
@@ -391,20 +410,28 @@ def edit(vendor_id, ids, parts, discount, expected, actor, reason=None):
         raise PaymentError("The discount must be less than the bill.")
     if sum(parts.values()) != due:
         raise PaymentError(f"The amounts add up to {rupees(sum(parts.values()))} but should be {rupees(due)}.", 409)
-    if parts == before and new_discount == old_discount:
+    from services import player_payments
+    _, paid_by = _players(vendor_id, mine)
+    was = sorted((p["player"], p["mode"], int(round(p["amount"] * 100))) for p in paid_by)
+    if parts == before and new_discount == old_discount and (
+            not shares or was == sorted((s["player"], s["mode"], s["paise"]) for s in shares)):
         return _view(vendor_id, mine, others), False
     rows = _merge(mine)
     if new_discount != old_discount:
         rows = _set_discount(rows, new_discount)
     allocate(rows, parts)
     _sync_sales([r["id"] for r in rows], max(parts, key=parts.get))
+    player_payments.spread(_load("id = ANY(:ids) OR (booking_id = ANY(:b) AND reference_id = ANY(:refs))", ids=[r["id"] for r in rows],
+                                 b=[r["booking_id"] for r in rows if r["booking_id"]], refs=[_root(r) for r in rows]), shares or [], parts)
+    _, now_by = _players(vendor_id, rows)
     if _table("cafe_activity_audit"):
         db.session.execute(text("""INSERT INTO cafe_activity_audit(vendor_id, actor_id, actor_name, action, details, created_at)
             VALUES (:v, :aid, :an, :a, CAST(:d AS json), :now)"""), {
             "v": int(vendor_id), "aid": str(actor.get("staff_id") or "owner")[:80], "an": (actor.get("staff_name") or "Owner")[:120],
             "a": AUDIT_ACTION, "now": datetime.utcnow(), "d": json.dumps({
                 "bill": _key(rows), "booking_id": rows[0]["booking_id"], "customer": rows[0]["user_name"],
-                "from": describe(before, old_discount), "to": describe(parts, new_discount), "reason": reason})})
+                "from": player_payments.describe(paid_by, old_discount) if paid_by else describe(before, old_discount),
+                "to": player_payments.describe(now_by, new_discount) if now_by else describe(parts, new_discount), "reason": reason})})
     mine, others = _bill(vendor_id, [rows[0]["id"]])
     return _view(vendor_id, mine, others), True
 

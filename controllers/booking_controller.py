@@ -5175,10 +5175,12 @@ def new_booking(vendor_id, payload=None):
         if desk_mode not in {'cash', 'card', 'upi', 'pay_at_cafe', 'pay_in_cafe', 'pass', 'monthly_credit', 'cafe_wallet'}:
             return jsonify(message='Unsupported desk payment method. Use verified app checkout for wallets or gateway.'), 400
         from services.cash_shift_guard import cash_shift_block
-        # Paid now in more than one way: [{mode, amount}] with a desk paymentType.
-        from services import desk_payments
+        # Paid now in more than one way: [{mode, amount}] with a desk paymentType. A squad
+        # may add who paid each amount: {player: position, name}.
+        from services import desk_payments, player_payments
         try:
             payment_parts = desk_payments.parse_parts(data.get("payments"))
+            player_shares = player_payments.parse(data.get("payments"))
         except desk_payments.PaymentError as exc:
             return jsonify(success=False, message=exc.message), exc.status
         if payment_parts and desk_mode not in payment_parts:
@@ -6429,7 +6431,9 @@ def new_booking(vendor_id, payload=None):
         )
         if payment_parts:
             charged = Transaction.query.filter(Transaction.booking_id.in_([b.id for b in bookings]))
-            desk_payments.allocate_ids([tx.id for tx in charged], payment_parts, before_tax=True)
+            payment_parts = desk_payments.allocate_ids([tx.id for tx in charged], payment_parts, before_tax=True)
+            if player_shares:
+                player_payments.spread(desk_payments._load("booking_id = ANY(:b)", b=[b.id for b in bookings]), player_shares, payment_parts)
         db.session.commit()
         current_app.logger.info(
             "new_booking.persisted vendor_id=%s bookings=%s elapsed_ms=%.1f",
@@ -10430,9 +10434,11 @@ def settle_pending_booking_transactions(booking_id):
         mode = str(body.get("mode_of_payment") or "").strip().lower()
         waive_off_amount = float(body.get("waive_off_amount") or 0.0)
         # Paid in more than one way: [{mode, amount}]. Rows are settled as one, then split.
-        from services import desk_payments
+        # A squad may add who paid each amount: {player: position, name}.
+        from services import desk_payments, player_payments
         try:
             parts = desk_payments.parse_parts(body.get("payments"), allow_credit=True)
+            player_shares = player_payments.parse(body.get("payments"))
         except desk_payments.PaymentError as exc:
             return jsonify(success=False, message=exc.message), exc.status
         if parts:
@@ -10583,6 +10589,7 @@ def settle_pending_booking_transactions(booking_id):
         if parts and settled_ids:
             db.session.flush()
             desk_payments.allocate_ids(settled_ids + ([discount_tx.id] if discount_tx else []), parts)
+            player_payments.add(booking_id, player_shares, parts)
 
         if credit_account and credit_charge > 0:
             due_date = compute_credit_due_date(

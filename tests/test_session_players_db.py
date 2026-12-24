@@ -389,3 +389,72 @@ def test_new_booking_paid_part_cash_part_upi(env):
     paid = env.rows("SELECT mode_of_payment, amount, settlement_status, reference_id FROM transactions WHERE booking_id=:b ORDER BY amount", b=bid)
     assert [(r["mode_of_payment"].lower(), r["amount"], r["settlement_status"]) for r in paid] == [("cash", 100, "completed"), ("upi", 180, "completed")]
     assert sum(1 for r in paid if str(r["reference_id"] or "").startswith("split:")) == 1
+
+
+def paid_by(env, bid):
+    card = env.call("GET", f"/vendor/1/bookings/{bid}/details").json["booking"]
+    return [(p["name"], p["mode"], p["amount"]) for p in card["player_payments"]]
+
+
+def shares(*rows):
+    return [{"player": p, "name": n, "mode": m, "amount": a} for p, n, m, a in rows]
+
+
+def test_each_squad_player_pays_their_own_share_when_booking(env):
+    bid = env.start(players=3, minutes=60, payment="Cash", members=[{"name": "Dev", "phone": ""}],
+                    payments=shares((1, "aakash", "cash", 140), (2, "Dev", "upi", 140), (3, None, "cash", 140)))
+    # Two players paid cash: one cash row, still told apart by name.
+    assert sorted((r["payment_use_case"], r["amount"]) for r in env.money(bid)) == [("cash", 280), ("upi", 140)]
+    assert paid_by(env, bid) == [("aakash sasanwar", "cash", 140), ("Dev", "upi", 140), ("Player 3", "cash", 140)]
+
+
+def test_shares_at_the_end_with_added_tax_edits_and_a_friend_who_paid_on_joining(env):
+    bid = env.start(players=2, minutes=60, members=[{"name": "Dev", "phone": ""}])
+    assert env.add(bid, names=("Riya",), payment="card", expected=140).status_code == 200
+    settle = lambda pay: env.call("POST", f"/booking/{bid}/settle-pending", {"payments": pay, "booking_types": ["direct", "pay_at_cafe", "booking"], "waive_off_amount": 30})
+    assert settle(shares((1, "a", "cash", 150), (2, "Dev", "upi", 90))).status_code == 409
+    for bad in (0, "2", True, None):
+        pay = shares((1, "a", "cash", 150), (bad, "Dev", "upi", 100))
+        assert settle(pay).status_code == 400, bad
+    done = settle(shares((1, "a", "cash", 150), (2, "Dev", "upi", 100)))
+    assert done.status_code == 200, done.json
+    assert paid_by(env, bid) == [("aakash sasanwar", "cash", 150), ("Dev", "upi", 100), ("Riya", "card", 140)]
+
+    ids = [r["id"] for r in env.rows("SELECT id FROM transactions WHERE booking_id=:b", b=bid)]
+    env.run("CREATE TABLE cafe_activity_audit(id serial, vendor_id int, actor_id varchar(80), actor_name varchar(120), action varchar(64), details json, created_at timestamp)")
+    env.db.session.commit()
+    seen = env.call("GET", "/vendor/1/desk-payments", ids=str(ids[0])).json["payment"]
+    assert [p["name"] for p in seen["players"]] == ["aakash sasanwar", "Dev", "Riya"] and len(seen["player_payments"]) == 3
+    put = lambda pay: env.call("PUT", "/vendor/1/desk-payments", {"transaction_ids": ids, "payments": pay})
+    # Same totals each way, but another player paid them: still a change worth recording.
+    swapped = put(shares((1, "a", "upi", 100), (2, "Dev", "cash", 150), (3, "Riya", "card", 140))).json
+    assert swapped["changed"] and swapped["payment"]["history"][0]["to"] == \
+        "aakash sasanwar UPI ₹100 + Dev Cash ₹150 + Riya Card ₹140, discount ₹30"
+    assert paid_by(env, bid) == [("aakash sasanwar", "upi", 100), ("Dev", "cash", 150), ("Riya", "card", 140)]
+    ids = swapped["payment"]["transaction_ids"]
+    assert put(shares((1, "a", "upi", 100), (2, "Dev", "cash", 150), (3, "Riya", "card", 140))).json["changed"] is False
+    # Edited without naming players: the old names no longer hold.
+    assert put([{"mode": "cash", "amount": 390}]).status_code == 200 and paid_by(env, bid) == []
+    assert "player_payments" not in env.details(bid)
+
+
+def test_shares_follow_the_real_bill_and_the_right_booking():
+    from services import player_payments as pp
+    mine = pp.parse(shares((1, "A", "cash", 50), (2, "B", "cash", 25), (3, "C", "upi", 25)))
+    fitted = pp.fit(mine, {"cash": 8850, "upi": 2950})  # GST added on top
+    assert [(s["player"], s["paise"]) for s in fitted] == [(1, 5900), (2, 2950), (3, 2950)]
+    assert sum(s["paise"] for s in pp.fit(pp.parse(shares((1, "A", "cash", 1), (2, "B", "cash", 1), (3, "C", "cash", 1))), {"cash": 1000})) == 1000
+    assert pp.parse([{"mode": "cash", "amount": 5}]) == [] and pp.parse(None) == []
+    # Details copied to another booking do not make its players look paid.
+    copied = {"player_payments": [{"booking_id": 1, "player": 1, "name": "A", "mode": "cash", "amount": 5}]}
+    assert pp.view({2: copied}, []) == [] and len(pp.view({1: copied}, [])) == 1
+
+
+def test_two_bookings_paid_together_keep_each_players_total(env, monkeypatch):
+    from services import player_payments as pp
+    saved = {}
+    monkeypatch.setattr(pp, "_save", lambda b, s, keep: saved.__setitem__(b, [(x["player"], x["mode"], x["paise"]) for x in s]))
+    row = lambda b, mode, amount: {"booking_id": b, "mode_of_payment": mode, "amount": amount, "total_with_tax": 0}
+    pp.spread([row(1, "cash", 100), row(2, "cash", 50), row(2, "upi", 50)],
+              pp.parse(shares((1, "A", "cash", 75), (2, "B", "cash", 75), (3, "C", "upi", 50))), {"cash": 15000, "upi": 5000})
+    assert saved == {1: [(1, "cash", 7500), (2, "cash", 2500)], 2: [(2, "cash", 5000), (3, "upi", 5000)]}
