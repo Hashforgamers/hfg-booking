@@ -29,16 +29,21 @@ IN_USE = {
 
 def _bill(vendor_id, ids):
     """(every row of the booking or food sale the ids belong to, the food sale ids)."""
+    rows, sales = _whole_bill(vendor_id, ids)
+    # A sale and the money handed back on it are separate rows of one bill, so compare only now.
+    if not {int(i) for i in ids} <= {r["id"] for r in rows}:
+        raise PaymentError("Discard one booking or sale at a time.")
+    return rows, sales
+
+
+def _whole_bill(vendor_id, ids):
     ids = sorted({int(i) for i in ids})
     chosen = payments._load("vendor_id=:v AND id = ANY(:ids)", v=int(vendor_id), ids=ids)
     if not chosen or len(chosen) != len(ids):
         raise PaymentError("Transaction not found for this cafe. Refresh Transactions.", 404)
-    bookings = {r["booking_id"] for r in chosen if r["booking_id"]}
-    roots = {int(payments._root(r)[len(SPLIT):]) for r in chosen if not r["booking_id"]}
-    if len(bookings) + len(roots) != 1:
-        raise PaymentError("Discard one booking or sale at a time.")
-    if bookings:
-        return payments._load("vendor_id=:v AND booking_id = ANY(:b)", v=int(vendor_id), b=list(bookings)), []
+    if chosen[0]["booking_id"]:
+        return payments._load("vendor_id=:v AND booking_id=:b", v=int(vendor_id), b=chosen[0]["booking_id"]), []
+    roots = {int(payments._root(chosen[0])[len(SPLIT):])}
     sales = []
     if payments._table("desk_meal_sales"):
         returned = payments._table("meal_returns")
@@ -115,6 +120,11 @@ def _blocked(vendor_id, rows):
 
 def _view(vendor_id, rows, blocked):
     notes = []
+    back = -sum(line_paise(r) for r in rows if str(r["booking_type"] or "").lower() == "meal_return")
+    if back > 0:
+        # Without this a fully returned sale reads as ₹0 for no visible reason.
+        notes.append(f"{payments.rupees(sum(line_paise(r) for r in rows) + back)} was charged and {payments.rupees(back)} handed back "
+                     "for returned food. Both entries are removed together.")
     credit = sum(float(c["amount"] or 0) for c in _credit_charges(vendor_id, rows))
     if credit:
         notes.append(f"{payments.rupees(int(round(credit * 100)))} will also come off this customer's credit balance.")

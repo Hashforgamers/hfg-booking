@@ -122,8 +122,12 @@ def test_food_sale_goes_with_its_items_and_returns(owner):
     # Starting from the sale or from the money handed back is the same bill.
     for start in (900, 901):
         assert owner.see([start]).json["bill"]["amount"] == 139
-    assert "stock" in owner.see([900]).json["bill"]["notes"][0]
-    done = owner.remove([901], 139)
+    bill = owner.see([900]).json["bill"]
+    assert "₹179 was charged and ₹40 handed back" in bill["notes"][0] and "stock" in bill["notes"][1]
+    assert owner.remove([900, 902], 199).status_code == 400  # another customer's sale
+    # The page sends back every row the preview listed: the sale, its split part and the refund.
+    assert len(bill["transaction_ids"]) == 3
+    done = owner.remove(bill["transaction_ids"], bill["amount"])
     assert done.status_code == 200, done.json
     assert owner.rows() == [("cash", 60, "meals_only", "completed")]
     assert owner.one("SELECT count(*) FROM desk_meal_sales") == 1 and owner.one("SELECT count(*) FROM meal_returns") == 0
@@ -135,3 +139,21 @@ def test_nothing_is_removed_without_the_activity_log(owner):
     ids = owner.ids(owner.over(10, use="cash"))
     owner.run("DROP TABLE cafe_activity_audit"); owner.db.session.commit()
     assert owner.remove(ids, 100).status_code == 503 and owner.ids(owner.one("SELECT booking_id FROM transactions")) == ids
+
+
+def test_fully_returned_sale_comes_to_zero_and_can_be_discarded(owner):
+    owner.run("""CREATE TABLE desk_meal_sales(id bigserial PRIMARY KEY, vendor_id int, transaction_id int NOT NULL UNIQUE REFERENCES transactions(id))""")
+    owner.run("""CREATE TABLE meal_returns(id bigserial PRIMARY KEY, booking_id int, meal_sale_id bigint REFERENCES desk_meal_sales(id),
+        refund_transaction_id int REFERENCES transactions(id))""")
+    for tx, amount, kind in ((900, 20, "meals_only"), (901, -20, "meal_return")):
+        owner.fill("transactions", id=tx, vendor_id=1, user_id=5, booking_id=None, user_name="Walk-in customer", amount=amount, original_amount=amount,
+                   meals_amount=amount, total_with_tax=amount, mode_of_payment="cash", payment_use_case="cash", booking_type=kind,
+                   settlement_status="completed", source_channel="dashboard")
+    owner.run("INSERT INTO desk_meal_sales(id,vendor_id,transaction_id) VALUES(1,1,900)")
+    owner.run("INSERT INTO meal_returns(meal_sale_id,refund_transaction_id) VALUES(1,901)")
+    owner.db.session.commit()
+    bill = owner.see([901]).json["bill"]
+    assert bill["amount"] == 0 and sorted(bill["transaction_ids"]) == [900, 901]
+    done = owner.remove(bill["transaction_ids"], bill["amount"])
+    assert done.status_code == 200, done.json
+    assert owner.rows() == []
