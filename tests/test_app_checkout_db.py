@@ -3,6 +3,8 @@
 Requests carry exactly what the app sends (HFG-frontend feature/retention-sprint);
 only Razorpay and the token decryption are replaced.
 """
+import hashlib
+import hmac
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta, timezone
 from types import SimpleNamespace
@@ -387,3 +389,64 @@ def test_my_bookings_show_the_new_booking_with_its_code_and_food(shop):
     assert '"price":100.0' in raw and '"total_price":100.0' in raw
     # The app casts cafe_name to a map; a string would crash its booking list.
     assert row["slot"]["gaming_type_id"]["cafe_name"] is None
+
+
+# --- paid but not booked ------------------------------------------------------
+
+@pytest.fixture
+def alerts(shop, monkeypatch):
+    from services import mail_service, payment_alerts
+    jobs, mails = {}, []
+
+    def enqueue_in(delay, func, *args, job_id=None, **_):
+        if func is payment_alerts.alert_if_not_booked:
+            jobs[job_id] = lambda: func(*args)
+    monkeypatch.setitem(shop.app.extensions, "scheduler", SimpleNamespace(enqueue_in=enqueue_in))
+    monkeypatch.setattr(mail_service, "send_email", lambda subject, to, body, html_fragment=None: mails.append((subject, to, html_fragment)))
+    monkeypatch.setenv("PAYMENT_ALERT_EMAIL", "ops@example.test")
+    return SimpleNamespace(jobs=jobs, mails=mails)
+
+
+def test_support_hears_about_a_payment_without_a_booking(shop, alerts):
+    b = shop.ids(shop.hold([110]))
+    pid = shop.paid(5000)                                     # wrong amount: refused
+    assert shop.confirm(b, payment_id=pid).status_code == 400
+    assert shop.confirm(b, payment_id=pid).status_code == 400
+    assert len(alerts.jobs) == 1 and not alerts.mails         # one check, however often the app tries
+    alerts.jobs["paid-not-booked-pay_1"]()
+    (subject, to, page), = alerts.mails
+    assert "pay_1" in subject and to == ["ops@example.test"]
+    for part in ("\u20b950.00", "Asha Rao", "9876543210", f"Booking #{b[0]}", "Cafe 1", "10:00-11:00"):
+        assert part in page, part
+
+
+def test_a_payment_that_was_never_confirmed_is_reported_from_its_capture(shop, alerts):
+    b = shop.ids(shop.hold([110]))
+    pid = shop.paid(10000)
+    shop.app.config["RAZORPAY_KEY_SECRET"] = "secret"
+    sign = hmac.new(b"secret", f"order_{pid}|{pid}".encode(), hashlib.sha256).hexdigest()
+    r = shop.post("/api/capture_payment", {"razorpay_payment_id": pid, "razorpay_order_id": f"order_{pid}",
+                                           "razorpay_signature": sign, "booking_id": b[0]})
+    assert r.status_code == 200, r.json
+    alerts.jobs["paid-not-booked-pay_1"]()
+    assert len(alerts.mails) == 1
+
+
+def test_no_alert_for_a_booked_or_refunded_payment(shop, alerts):
+    b = shop.ids(shop.hold([110]))
+    assert shop.confirm(b, payment_id=shop.paid(10000)).status_code == 200
+    b = shop.ids(shop.hold([111]))
+    assert shop.confirm(b, payment_id=shop.paid(5000, "pay_2", amount_refunded=5000)).status_code == 400
+    assert len(alerts.jobs) == 2
+    for job in alerts.jobs.values():
+        job()
+    assert alerts.mails == []
+
+
+def test_a_broken_queue_does_not_stop_a_paid_booking(shop, monkeypatch):
+    b = shop.ids(shop.hold([110]))
+
+    def down(*a, **k):
+        raise ConnectionError("redis")
+    monkeypatch.setitem(shop.app.extensions, "scheduler", SimpleNamespace(enqueue_in=down))
+    assert shop.confirm(b, payment_id=shop.paid(10000)).status_code == 200

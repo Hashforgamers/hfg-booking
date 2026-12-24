@@ -88,7 +88,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from services.security import auth_required_self
 from services.vendor_access import require_vendor_permission, internal_booking_headers
-from services import app_checkout
+from services import app_checkout, payment_alerts
 from services.slot_capacity import booking_units
 
 from utils.realtime import build_booking_event_payload
@@ -3000,6 +3000,9 @@ def capture_payment():
                          and (order.get('notes') or {}).get('cafe_pass_id'))):
             return cafe_context_required()
 
+        if not (order.get('notes') or {}).get('purpose'):
+            payment_alerts.watch(payment_id, g.auth_user_id, data.get('booking_id'))
+
         if payment['status'] == 'authorized':
             # Capture payment manually if not auto-captured during order creation
             amount = payment['amount']  # amount in paisa
@@ -3907,6 +3910,7 @@ def confirm_booking():
                     owner_note = (order.get("notes") or {}).get("user_id") or (payment.get("notes") or {}).get("user_id")
                     if str(owner_note or "") != str(int(g.auth_user_id)):
                         return jsonify({"message": "Payment order does not belong to this user"}), 403
+                    payment_alerts.watch(payment_id, g.auth_user_id, booking_ids)
                     existing_payment = BookingGatewayPayment.query.filter_by(payment_id=str(payment_id)).with_for_update().first()
                     if existing_payment:
                         return jsonify({"message": "Payment has already been used for another booking"}), 409
