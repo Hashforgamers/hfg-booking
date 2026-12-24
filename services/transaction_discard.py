@@ -193,3 +193,42 @@ def discard(vendor_id, ids, reason, expected, actor):
                          "date": str(rows[0]["booking_date"]), "reason": reason, "rows": kept})})
     db.session.expire_all()
     return view
+
+
+def _entry(record):
+    """One discarded bill, from the copy saved with it."""
+    details = record["details"] or {}
+    kept = details.get("rows") or {}
+    rows = kept.get("transactions") or []
+    first = min(rows, key=lambda r: (str(r.get("booking_date") or ""), str(r.get("booking_time") or "")), default={})
+    taken = f"{first['booking_date']}T{str(first.get('booking_time') or '00:00:00')[:8]}" if first.get("booking_date") else None
+    if taken:  # stored in UTC, except imported history, which is on the cafe's clock
+        taken += "+05:30" if first.get("source_channel") == "excel_import" else "Z"
+    return {
+        "id": record["id"], "discarded_at": record["created_at"].isoformat() + "Z", "discarded_by": record["actor_name"],
+        "reason": details.get("reason"), "booking_id": details.get("booking_id"), "customer": details.get("customer"),
+        "amount": (details.get("amount") or 0) / 100, "taken_at": taken,
+        "staff": next((r["initiated_by_staff_name"] for r in rows if r.get("initiated_by_staff_name")), None),
+        "items": [{"name": i.get("name"), "quantity": i.get("quantity")} for sale in kept.get("desk_meal_sales") or []
+                  for i in sale.get("items") or [] if isinstance(i, dict)],
+        "charges": [{
+            "id": r["id"], "type": r.get("booking_type"), "amount": line_paise({"total_with_tax": r.get("total_with_tax"), "amount": r.get("amount")}) / 100,
+            "mode": r.get("mode_of_payment"), "use_case": r.get("payment_use_case"), "status": r.get("settlement_status"),
+            "source": r.get("source_channel"), "part": str(r.get("reference_id") or "").startswith(SPLIT)} for r in rows],
+    }
+
+
+def discarded(vendor_id, search="", page=1, size=50):
+    """Every bill the owner discarded, newest first."""
+    if not payments._table("cafe_activity_audit"):
+        return {"items": [], "total": 0, "total_amount": 0, "page": 1, "page_size": size}
+    where, params = "vendor_id=:v AND action=:a", {"v": int(vendor_id), "a": AUDIT_ACTION}
+    if search:
+        params["q"] = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where += """ AND (details->>'customer' ILIKE :q OR details->>'reason' ILIKE :q OR details->>'booking_id' ILIKE :q
+            OR actor_name ILIKE :q)"""
+    total, amount = db.session.execute(text(
+        f"SELECT count(*), COALESCE(sum((details->>'amount')::numeric), 0) FROM cafe_activity_audit WHERE {where}"), params).first()
+    records = db.session.execute(text(f"""SELECT id, actor_name, created_at, details FROM cafe_activity_audit WHERE {where}
+        ORDER BY created_at DESC, id DESC LIMIT :n OFFSET :o"""), {**params, "n": size, "o": (page - 1) * size}).mappings().all()
+    return {"items": [_entry(r) for r in records], "total": total, "total_amount": float(amount) / 100, "page": page, "page_size": size}

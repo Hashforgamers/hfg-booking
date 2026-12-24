@@ -73,11 +73,16 @@ def put_payment(vendor_id):
     return jsonify(success=True, payment=bill, changed=changed)
 
 
-def _owner():
-    """The signed-in owner. The shared cafe login is not enough: staff use it too."""
+def _is_owner():
+    """Signed in as the owner. The shared cafe login is not enough: staff use it too."""
     staff = (getattr(g, "vendor_claims", None) or {}).get("staff")
-    if not isinstance(staff, dict) or str(staff.get("role") or "").lower() != "owner":
+    return isinstance(staff, dict) and str(staff.get("role") or "").lower() == "owner"
+
+
+def _owner():
+    if not _is_owner():
         raise payments.PaymentError("Only the owner can discard a transaction.", 403)
+    staff = g.vendor_claims["staff"]
     return {"staff_id": staff.get("id") or staff.get("staff_id") or "owner", "staff_name": staff.get("name") or "Owner"}
 
 
@@ -111,3 +116,14 @@ def discard_transaction(vendor_id):
     except Exception:
         current_app.logger.warning("transaction discard: socket emit failed for vendor %s", vendor_id)
     return jsonify(success=True, bill=bill)
+
+
+@desk_payments.get("/vendor/<int:vendor_id>/desk-payments/discarded")
+@require_vendor_permission("wallet.refund")
+def discarded_transactions(vendor_id):
+    if not _is_owner():
+        raise payments.PaymentError("Only the owner can see discarded transactions.", 403)
+    page = max(1, min(request.args.get("page", 1, type=int) or 1, 100000))
+    result = transaction_discard.discarded(vendor_id, " ".join(str(request.args.get("q") or "").lstrip("#").split())[:80], page)
+    db.session.rollback()
+    return jsonify(success=True, **result)

@@ -142,14 +142,15 @@ def test_nothing_is_removed_without_the_activity_log(owner):
 
 
 def test_fully_returned_sale_comes_to_zero_and_can_be_discarded(owner):
-    owner.run("""CREATE TABLE desk_meal_sales(id bigserial PRIMARY KEY, vendor_id int, transaction_id int NOT NULL UNIQUE REFERENCES transactions(id))""")
+    owner.run("""CREATE TABLE desk_meal_sales(id bigserial PRIMARY KEY, vendor_id int, transaction_id int NOT NULL UNIQUE REFERENCES transactions(id),
+        items jsonb)""")
     owner.run("""CREATE TABLE meal_returns(id bigserial PRIMARY KEY, booking_id int, meal_sale_id bigint REFERENCES desk_meal_sales(id),
         refund_transaction_id int REFERENCES transactions(id))""")
     for tx, amount, kind in ((900, 20, "meals_only"), (901, -20, "meal_return")):
         owner.fill("transactions", id=tx, vendor_id=1, user_id=5, booking_id=None, user_name="Walk-in customer", amount=amount, original_amount=amount,
                    meals_amount=amount, total_with_tax=amount, mode_of_payment="cash", payment_use_case="cash", booking_type=kind,
                    settlement_status="completed", source_channel="dashboard")
-    owner.run("INSERT INTO desk_meal_sales(id,vendor_id,transaction_id) VALUES(1,1,900)")
+    owner.run("INSERT INTO desk_meal_sales(id,vendor_id,transaction_id,items) VALUES(1,1,900,CAST(:i AS jsonb))", i='[{"name": "7up", "quantity": 1}]')
     owner.run("INSERT INTO meal_returns(meal_sale_id,refund_transaction_id) VALUES(1,901)")
     owner.db.session.commit()
     bill = owner.see([901]).json["bill"]
@@ -157,3 +158,28 @@ def test_fully_returned_sale_comes_to_zero_and_can_be_discarded(owner):
     done = owner.remove(bill["transaction_ids"], bill["amount"])
     assert done.status_code == 200, done.json
     assert owner.rows() == []
+    listed = owner.client.get(URL + "ed", headers=owner.as_role("owner")).json["items"][0]
+    assert listed["items"] == [{"name": "7up", "quantity": 1}] and [c["type"] for c in listed["charges"]] == ["meals_only", "meal_return"]
+
+
+def test_owner_sees_every_discarded_entry(owner):
+    look = lambda who=None, **q: owner.client.get(URL + "ed", headers=who or owner.as_role("owner"), query_string=q)
+    assert look().json["items"] == []
+    first, second = owner.over(10, paid=518, use="cash"), owner.over(11, paid=100, use="upi")
+    owner.edit(owner.ids(first), pay(cash=300, upi=200), discount=18)
+    owner.run("UPDATE transactions SET booking_date='2026-12-23', booking_time='18:43:00' WHERE booking_id=:b", b=first); owner.db.session.commit()
+    assert owner.remove(owner.ids(first), 500, "Duplicate entry: 100% same").status_code == 200
+    assert owner.remove(owner.ids(second), 100).status_code == 200
+    got = look().json
+    assert got["total"] == 2 and got["total_amount"] == 600 and [i["booking_id"] for i in got["items"]] == [second, first]
+    entry = got["items"][1]
+    assert (entry["customer"], entry["discarded_by"], entry["reason"], entry["amount"]) == ("Asha Rao", "Bina", "Duplicate entry: 100% same", 500)
+    assert entry["taken_at"] == "2026-12-23T18:43:00Z" and entry["discarded_at"].endswith("Z")
+    assert sorted(c["amount"] for c in entry["charges"]) == [-18, 200, 318] and sum(c["part"] for c in entry["charges"]) >= 1
+    for q, count in (("asha", 2), ("duplicate", 1), ("100% same", 1), ("%", 1), ("_", 0), ("bina", 2), ("nobody", 0), (f"#{second}", None)):
+        found = look(q=q).json
+        assert found["total"] == count if count is not None else second in [i["booking_id"] for i in found["items"]], q
+    assert look(page=2).json["items"] == [] and look(page="x").status_code == 200
+    for role in ("manager", "staff"):
+        assert look(owner.as_role(role)).status_code == 403
+    assert look(owner.headers()).status_code == 403 and look(owner.as_role("owner", 2)).status_code == 403
