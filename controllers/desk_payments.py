@@ -4,6 +4,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from db.extensions import db
 from services import desk_payments as payments
+from services import player_payments
 from services import transaction_discard
 from services.vendor_access import require_vendor_permission
 
@@ -60,7 +61,7 @@ def put_payment(vendor_id):
     bill, changed = payments.edit(
         vendor_id, _ids(data.get("transaction_ids") or []), parts, paise("discount"), paise("expected_collected"),
         {"staff_id": staff.get("id") or staff.get("staff_id"), "staff_name": staff.get("name")},
-        " ".join(str(data.get("reason") or "").split())[:200] or None)
+        " ".join(str(data.get("reason") or "").split())[:200] or None, player_payments.parse(data.get("payments")))
     db.session.commit()
     if changed:
         from utils.realtime import emit_vendor_event

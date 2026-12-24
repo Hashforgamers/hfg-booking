@@ -521,6 +521,12 @@ def add_players(vendor_id, booking_id, data, actor, now=None):
             details["desk_pricing"] = dict(desk, slot_base_amount=round(float(desk["slot_base_amount"]) + quote["group_price"], 2))
         if row_id == visit["booking"].id:
             details["player_joins"] = joins_of(details) + [join]
+            if len(friends) == 1 and payment != "pay_at_cafe" and option["amount"]:
+                # The friend's own payment, shown under their name on the bill.
+                from services import player_payments
+                details[player_payments.KEY] = player_payments.entries(row_id, details) + [{
+                    "booking_id": row_id, "player": after, "name": friends[0]["name"], "mode": payment,
+                    "amount": round(sum(float(r.total_with_tax or r.amount or 0) for r in rows), 2), "at": join["recorded_at"]}]
 
     _write_details(visit["ids"], change)
     db.session.flush()
