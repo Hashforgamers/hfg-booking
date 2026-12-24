@@ -88,6 +88,8 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from services.security import auth_required_self
 from services.vendor_access import require_vendor_permission, internal_booking_headers
+from services import app_checkout
+from services.slot_capacity import booking_units
 
 from utils.realtime import build_booking_event_payload
 from utils.realtime import emit_booking_event
@@ -139,6 +141,10 @@ def _read_cache_invalidate_prefix(prefix: str):
             _READ_MICROCACHE.pop(key, None)
             removed += 1
     return removed
+
+
+def _invalidate_user_bookings_cache(user_id):
+    return _read_cache_invalidate_prefix(f"user-bookings|u:{int(user_id)}|") if user_id else 0
 
 
 def _invalidate_pay_at_cafe_vendor_cache(vendor_id: int):
@@ -2230,6 +2236,13 @@ def booking_pricing_estimate():
             if squad_pricing_mode == "squad_discount"
             else 0.0
         )
+        # Without a date nobody knows which slots are being bought. If their prices
+        # differ (offers, rate cards), a per-slot figure times the number of slots is
+        # wrong, and 0 makes the app add up the slot prices it already listed.
+        price_depends_on_slot = (
+            book_date is None and not squad_enabled
+            and app_checkout.price_depends_on_slot(vendor_id, available_game.id)
+        )
 
         extra_controller_qty = 0
         extra_controller_fare = 0.0
@@ -2266,7 +2279,10 @@ def booking_pricing_estimate():
             "matched_game_id": int(available_game.id),
             "matched_game_name": available_game.game_name,
             "estimate_scope": "per_slot",
-            "price_basis": "scheduled_effective_price" if book_date else "current_effective_price",
+            "price_basis": (
+                "listed_slot_prices" if price_depends_on_slot
+                else "scheduled_effective_price" if book_date else "current_effective_price"
+            ),
             "squad_details": normalized_squad_details if squad_enabled else {
                 "enabled": False,
                 "player_count": 1,
@@ -2275,7 +2291,7 @@ def booking_pricing_estimate():
             },
             "pricing_engine": {
                 "slot_unit_price": round(slot_unit_price, 2),
-                "slot_base_total": round(slot_base_price, 2),
+                "slot_base_total": 0.0 if price_depends_on_slot else round(slot_base_price, 2),
                 "squad_discount_percent": round(squad_discount_percent, 2),
                 "squad_discount_amount": round(squad_discount_amount, 2),
                 "extra_controller_qty": int(extra_controller_qty),
@@ -2284,6 +2300,28 @@ def booking_pricing_estimate():
                 "estimated_final_amount": round(estimated_final_amount, 2),
             },
         }
+        if book_date and query.get("slot_ids"):
+            # Exact bill for these slots, the same arithmetic as /bookings/confirm.
+            try:
+                slot_ids = list(dict.fromkeys(int(v) for v in query["slot_ids"].split(",")))
+            except ValueError:
+                return jsonify({"success": False, "message": "slot_ids must be comma separated numbers"}), 400
+            slots = {s.id: s for s in Slot.query.filter(Slot.id.in_(slot_ids), Slot.gaming_type_id == available_game.id)}
+            if len(slots) != len(slot_ids) or len(slot_ids) > 20:
+                return jsonify({"success": False, "message": "slot_ids must be slots of this console"}), 400
+            unit_prices = [float(get_effective_price_for_schedule(vendor_id, available_game, book_date, slots[i]) or 0.0)
+                           for i in slot_ids]
+            players = squad_player_count if uses_multi_slot_units else 1
+            slots_total = sum(unit_prices) * players
+            discount = slots_total * squad_discount_percent / 100.0 if squad_pricing_mode == "squad_discount" else 0.0
+            response_payload["checkout"] = {
+                "book_date": book_date.isoformat(),
+                "slot_prices": [{"slot_id": i, "price": round(p, 2)} for i, p in zip(slot_ids, unit_prices)],
+                "slots_total": round(slots_total, 2),
+                "squad_discount_total": round(discount, 2),
+                "extra_controller_total": round(extra_controller_fare, 2),
+                "total": round(slots_total - discount + extra_controller_fare, 2),
+            }
         _read_cache_set(
             cache_key,
             response_payload,
@@ -3059,7 +3097,16 @@ def create_booking():
         )
         log.info("bookings.post.vendor_resolved cid=%s vendor_id=%s", cid, vendor_id)
 
+        if squad_enabled and isinstance(slot_ids, list):
+            # The app repeats a slot once per PC. slot_units already books every PC
+            # of the squad, so a repeat would hold and charge all of them again.
+            slot_ids = list(dict.fromkeys(slot_ids))
+        # Trying again (a lost reply, or back and pay once more) replaces this
+        # gamer's own unpaid hold instead of taking a second console.
+        app_checkout.release_replaced_holds(user_id, vendor_id, game_id, slot_ids, book_date_obj)
+
         booking_mappings = []
+        repeated_requests = []
         duplicate_slots = []
         processed = 0
         skipped = 0
@@ -3085,6 +3132,12 @@ def create_booking():
                              ("no_entry" if slot_entry is None else ("no_slots" if int(slot_entry[0] or 0) < slot_units else "not_available")))
                     continue
 
+                # The same pay-at-cafe request sent again: answer with the one the cafe has.
+                repeat = is_pay_at_cafe and app_checkout.recent_cafe_request(
+                    user_id, game_id, slot_id, book_date_obj, slot_units)
+                if repeat and repeat["booking_id"] not in {b["booking_id"] for b in booking_mappings + repeated_requests}:
+                    repeated_requests.append(repeat)
+                    continue
                 # One gamer holding the same time twice is a mistaken re-booking,
                 # billed twice and taking a PC from others. Squads book PCs explicitly.
                 if not squad_enabled and _user_already_holds_slot(user_id, game_id, slot_id, book_date_obj):
@@ -3117,14 +3170,14 @@ def create_booking():
 
                 if scheduler:
                     scheduler.enqueue_in(
-                        timedelta(seconds=360),
+                        timedelta(seconds=app_checkout.HOLD_SECONDS),
                         BookingService.release_slot,
                         slot_id,
                         booking.id,
                         book_date_obj
                     )
                     log.info("bookings.post.release_scheduled cid=%s slot_id=%s booking_id=%s delay_sec=%s",
-                             cid, slot_id, booking.id, 360)
+                             cid, slot_id, booking.id, app_checkout.HOLD_SECONDS)
 
             except Exception as loop_err:
                 # Do not abort the entire batch; record and continue
@@ -3135,6 +3188,7 @@ def create_booking():
             db.session.commit()
             log.info("bookings.post.db_committed cid=%s bookings_count=%s skipped=%s processed=%s",
                      cid, len(booking_mappings), skipped, processed)
+            _invalidate_user_bookings_cache(user_id)
             if is_pay_at_cafe:
                 _invalidate_pay_at_cafe_vendor_cache(int(vendor_id))
         except Exception as commit_err:
@@ -3142,6 +3196,10 @@ def create_booking():
             log.exception("bookings.post.db_commit_failed cid=%s error=%s", cid, commit_err)
             return jsonify({"message": "Failed to freeze slot(s)", "error": "commit_failed"}), 500
 
+        if repeated_requests and not booking_mappings:
+            # The cafe already has this request: same answer, no second alert.
+            return jsonify({"message": "Slots frozen", "bookings": repeated_requests,
+                            "squad_details": normalized_squad_details if squad_enabled else {}}), 200
         if not booking_mappings:
             log.info("bookings.post.none_booked cid=%s", cid)
             if duplicate_slots and len(duplicate_slots) == processed:
@@ -3281,7 +3339,7 @@ def create_booking():
         log.info("bookings.post.success cid=%s bookings=%s", cid, booking_mappings)
         return jsonify({
             "message": "Slots frozen",
-            "bookings": booking_mappings,
+            "bookings": repeated_requests + booking_mappings,
             "squad_details": normalized_squad_details if squad_enabled else {},
         }), 200
 
@@ -3318,7 +3376,8 @@ def release_slot():
                 continue
 
             try:
-                BookingService.release_slot(slot_id, booking_id, book_date_obj.strftime("%Y-%m-%d"))
+                BookingService.release_slot(
+                    app_checkout.held_slot_id(booking_id, slot_id), booking_id, book_date_obj.strftime("%Y-%m-%d"))
                 success_count += 1
             except Exception as e:
                 errors.append({"index": index, "error": f"Failed to release slot: {str(e)}"})
@@ -3748,14 +3807,21 @@ def confirm_booking():
                    'pass_hour': 'hour_pass', 'pass': 'date_pass', 'cafe_pass': 'date_pass',
                    'global_pass': 'date_pass', 'hash_global_pass': 'date_pass', 'cafe_specific_pass': 'date_pass'}
         payment_mode = aliases.get(normalized_payment_mode, normalized_payment_mode)
-        if payment_mode not in {'wallet', 'cafe_wallet', 'payment_gateway', 'date_pass', 'hour_pass'}:
-            return jsonify(message='Unsupported confirmation method. Pay in cafe must use the acceptance flow.'), 400
         if use_hour_pass and use_pass:
             return jsonify(message='Select one pass type'), 400
+        # The app sends payment_mode "none" with a pass, so the pass flag decides first.
         if use_hour_pass:
             payment_mode = 'hour_pass'
         elif use_pass:
             payment_mode = 'date_pass'
+        # "voucher" is the app's checkout for a voucher that covers the whole bill.
+        if payment_mode not in {'wallet', 'cafe_wallet', 'payment_gateway', 'date_pass', 'hour_pass', 'voucher'}:
+            return jsonify(message='Unsupported confirmation method. Pay in cafe must use the acceptance flow.'), 400
+        if payment_mode == 'date_pass' and user_pass_id:
+            # The app lists both pass kinds and sends use_pass for either.
+            owned_pass = app_checkout.owned_pass(g.auth_user_id, user_pass_id)
+            if owned_pass and owned_pass.pass_mode == 'hour_based':
+                payment_mode, hour_pass_uid = 'hour_pass', owned_pass.pass_uid
         use_hour_pass = payment_mode == 'hour_pass'
         use_pass = payment_mode == 'date_pass'
         if (use_pass or use_hour_pass) and extra_services_list:
@@ -3807,6 +3873,14 @@ def confirm_booking():
             vendor_ids = db.session.query(AvailableGame.vendor_id).join(Booking,Booking.game_id==AvailableGame.id).filter(Booking.id.in_(booking_ids)).distinct().all()
             for (vid,) in sorted(vendor_ids):
                 db.session.execute(text('SELECT pg_advisory_xact_lock(220926,:vid)'),{'vid':vid})
+
+        # The app sends the same confirm again after a 5xx or a timeout. Wait for the
+        # first one, then answer with its result instead of "already used".
+        app_checkout.lock_bookings(booking_ids)
+        earlier = app_checkout.finished_checkout(g.auth_user_id, booking_ids, book_date, payment_mode, payment_id)
+        if earlier:
+            db.session.rollback()
+            return jsonify(earlier), 200
 
         # Setup Razorpay client
         RAZORPAY_KEY_ID = current_app.config.get("RAZORPAY_KEY_ID")
@@ -3886,6 +3960,16 @@ def confirm_booking():
         )
         if len(set(booking_ids)) != len(booking_ids) or len(booking_objects) != len(booking_ids):
             return jsonify(message='Every booking ID must exist and occur only once'), 400
+        if (razorpay_payment_verified and any(b.status == 'verification_failed' for b in booking_objects)
+                and all(int(b.user_id or 0) == int(g.auth_user_id) for b in booking_objects)):
+            # Paid, but the hold ran out while the gamer was in the UPI app.
+            if not app_checkout.reopen_expired_holds(g.auth_user_id, booking_objects):
+                db.session.rollback()
+                current_app.logger.error(
+                    "booking.paid_but_unavailable user_id=%s booking_ids=%s payment_id=%s: refund needed",
+                    g.auth_user_id, booking_ids, payment_id)
+                return jsonify(message='Your payment arrived after the hold ended and this time is now taken. '
+                                       'Please contact support for a refund.', code='slot_taken_after_payment'), 409
         if any(booking.status != 'pending_verified' for booking in booking_objects):
             return jsonify(message='Only unpaid pending bookings can be confirmed here'), 409
         if not booking_objects:
@@ -3921,8 +4005,14 @@ def confirm_booking():
                 )
             except ValueError as squad_error:
                 return jsonify({"message": str(squad_error)}), 400
+            if (persisted_squad_details.get("enabled")
+                    and _requires_multi_console_units(first_game.game_name or "", vendor_id=first_game.vendor_id)
+                    and any(booking_units(b.squad_details) > persisted_squad_details["player_count"] for b in booking_objects)):
+                return jsonify({"message": "Squad size is smaller than the PCs reserved. Create a new booking."}), 400
             for booking in booking_objects:
-                booking.squad_details = dict(persisted_squad_details, booked_date=book_date.isoformat())
+                # Keep what the hold recorded (slot_units): a cancel returns that many PCs.
+                booking.squad_details = {**(booking.squad_details or {}), **persisted_squad_details,
+                                         "booked_date": book_date.isoformat()}
 
         squad_enabled = bool(persisted_squad_details.get("enabled"))
         squad_console_group = str(persisted_squad_details.get("console_group") or "").strip().lower()
@@ -4248,7 +4338,10 @@ def confirm_booking():
                     ).first()
                 voucher = voucher_cache[user.id]
                 if voucher:
-                    voucher_discount = voucher_discount_amount(amount_payable, voucher.discount_percentage)
+                    # Off the price before the squad discount, as the app's summary shows it.
+                    before_squad_discount = amount_payable + discount_amount
+                    voucher_discount = min(
+                        voucher_discount_amount(before_squad_discount, voucher.discount_percentage), amount_payable)
                     discount_amount += voucher_discount
                     amount_payable -= voucher_discount
 
@@ -4259,7 +4352,12 @@ def confirm_booking():
                 accepted = 'hash_global_pass' if active_pass.cafe_pass.vendor_id is None else 'cafe_specific_pass'
             else:
                 accepted = 'hash_wallet' if payment_mode == 'wallet' else 'cafe_wallet' if payment_mode == 'cafe_wallet' else 'payment_gateway'
-            require_method(vendor.id, accepted)
+            if payment_mode == 'voucher':
+                if amount_payable > 0 or extra_controller_fare_total > 0:
+                    db.session.rollback()
+                    return jsonify(message='This voucher does not cover the full amount. Choose a payment method.'), 400
+            else:
+                require_method(vendor.id, accepted)
 
             # Payment processing
             normalized_payment_mode = str(payment_mode or "").strip().lower()
@@ -4587,13 +4685,14 @@ def confirm_booking():
         if razorpay_payment is not None:
             expected_paise = int((Decimal(str(total_amount_paid)) * Decimal("100")).quantize(Decimal("1")))
             if (
-                not gateway_amount_matches(razorpay_payment.get("amount"), expected_paise)
+                not gateway_amount_matches(razorpay_payment.get("amount"), expected_paise, lines=len(booking_objects))
                 or str(razorpay_payment.get("currency") or "").upper() != "INR"
             ):
                 db.session.rollback()
                 return jsonify({"message": "Captured payment amount does not match the booking total"}), 400
             gateway_payment_ledger.status = "settled"
         db.session.commit()
+        _invalidate_user_bookings_cache(g.auth_user_id)
         _send_booking_mail_async(current_app._get_current_object(), mail_jobs)
         if vendor_mail_jobs:
             _send_vendor_booking_mail_async(
@@ -4644,20 +4743,25 @@ def confirm_booking():
 
 def voucher_discount_amount(amount, percent):
     """Voucher discount on one booking line, to the paisa (the app never truncates to rupees)."""
+    if float(percent or 0) >= 100:
+        return float(amount or 0)  # all of it, including any fraction of a paisa
     value = Decimal(str(amount or 0)) * Decimal(str(percent or 0)) / Decimal("100")
     value = min(max(value, Decimal("0")), Decimal(str(amount or 0)))
     return float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
-def gateway_amount_matches(captured_paise, expected_paise):
+def gateway_amount_matches(captured_paise, expected_paise, lines=1):
     """The app builds the order as int(total * 100), which truncates a float total
-    such as 66.33 to 6632 paise. Accept that one-paisa shortfall, never more, and
-    never an overpayment."""
+    such as 66.33 to 6632 paise. Accept that one-paisa shortfall, and never an
+    overpayment on a single booking. Each further booking in the checkout is
+    rounded to the paisa on its own here but once for the whole bill in the app,
+    so it may add one paisa either way."""
     try:
         captured = int(captured_paise or 0)
     except (TypeError, ValueError):
         return False
-    return expected_paise - 1 <= captured <= expected_paise
+    spread = max(int(lines or 1), 1) - 1
+    return expected_paise - 1 - spread <= captured <= expected_paise + spread
 
 
 def checkout_expected_paise(unit_prices, extras_per_line, voucher_percent=None, controller_fare=0.0):
@@ -4680,7 +4784,8 @@ def _gateway_pays_desk_rate(captured_paise, quoted_prices, slot_sum_prices, extr
     from before the change); any other amount is judged against the rate card."""
     quoted = checkout_expected_paise(quoted_prices, extras_per_line, voucher_percent, controller_fare)
     old = checkout_expected_paise(slot_sum_prices, extras_per_line, voucher_percent, controller_fare)
-    return gateway_amount_matches(captured_paise, quoted) or not gateway_amount_matches(captured_paise, old)
+    lines = len(quoted_prices)
+    return gateway_amount_matches(captured_paise, quoted, lines) or not gateway_amount_matches(captured_paise, old, lines)
 
 
 @booking_blueprint.route('/redeem-voucher', methods=['POST'])
@@ -7042,6 +7147,8 @@ def cancel_bookings_with_refund(
         booking_event_meta[booking_id] = summary
 
     db.session.commit()
+    for booking in ordered_bookings:
+        _invalidate_user_bookings_cache(booking.user_id)
 
     socketio = current_app.extensions.get('socketio')
     for booking in ordered_bookings:
@@ -8624,13 +8731,13 @@ def to_utc(dt):
 @booking_blueprint.route("/release_slot_job", methods=["POST"])
 def release_slot_controller():
     """
-    Releases bookings stuck in 'pending_verified' that are older than 2 minutes.
+    Releases bookings stuck in 'pending_verified' whose hold (HOLD_SECONDS) has run out.
     Uses Booking.created_at (IST-aware) and converts to UTC for comparison.
     """
     now = now_utc()
-    two_minutes_ago_utc = now - timedelta(minutes=2)
+    hold_expired_utc = now - timedelta(seconds=app_checkout.HOLD_SECONDS)
     now_ist = now.astimezone(IST)
-    two_minutes_ago_ist = two_minutes_ago_utc.astimezone(IST)
+    hold_expired_ist = hold_expired_utc.astimezone(IST)
 
     # Optional: constrain to a recent window to keep scans lean
     # Set to None to disable.
@@ -8641,7 +8748,7 @@ def release_slot_controller():
     current_app.logger.info(
         "🔍 Start release scan | now_utc=%s | now_ist=%s | threshold_utc=%s | threshold_ist=%s | recent_window_hours=%s | lower_bound_utc=%s | lower_bound_ist=%s",
         now.isoformat(), now_ist.isoformat(),
-        two_minutes_ago_utc.isoformat(), two_minutes_ago_ist.isoformat(),
+        hold_expired_utc.isoformat(), hold_expired_ist.isoformat(),
         recent_window_hours, (lower_bound_utc.isoformat() if lower_bound_utc else None),
         (lower_bound_ist.isoformat() if lower_bound_ist else None),
     )
@@ -8707,12 +8814,12 @@ def release_slot_controller():
                     )
                     continue
 
-                # Decision: older than 2 minutes?
-                if created_utc > two_minutes_ago_utc:
+                # Decision: hold run out?
+                if created_utc > hold_expired_utc:
                     skipped += 1
                     current_app.logger.debug(
                         "⏭️ Skip booking_id=%s: age too young (created_utc=%s > threshold_utc=%s)",
-                        booking.id, created_utc.isoformat(), two_minutes_ago_utc.isoformat()
+                        booking.id, created_utc.isoformat(), hold_expired_utc.isoformat()
                     )
                     continue
 
@@ -9744,6 +9851,7 @@ def accept_pay_at_cafe_booking():
         # Commit all changes
         db.session.commit()
         _invalidate_pay_at_cafe_vendor_cache(int(vendor_id))
+        _invalidate_user_bookings_cache(accepted_event['userId'])
 
         # Publish only after commit (a refetch must see the accepted rows) and
         # only to this vendor: the payload carries the gamer's access code.
@@ -9908,6 +10016,7 @@ def reject_pay_at_cafe_booking():
         # must not see these rows again.
         db.session.commit()
         _invalidate_pay_at_cafe_vendor_cache(int(vendor_id))
+        _invalidate_user_bookings_cache(getattr(primary_user, "id", None))
 
         from utils.realtime import emit_vendor_event
         emit_vendor_event(current_app.extensions.get('socketio'), 'pay_at_cafe_rejected', {
