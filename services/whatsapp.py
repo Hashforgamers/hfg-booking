@@ -60,6 +60,23 @@ def service_allowed(vendor_id, recipient, actor):
     return actor == 'automation' and booking_consent()
 
 
+def demo_blocked(vendor_id, recipient):
+    """Public demo cafes hold sample gamers, so they may only message Hash's own test numbers.
+
+    DEMO_WHATSAPP_TEST_NUMBERS is a comma-separated list, for example "98765 43210,+91 98765 43211".
+    """
+    from utils.demo_mode import side_effects_blocked
+    if not side_effects_blocked(vendor_id):
+        return False
+    allowed = set()
+    for number in os.getenv('DEMO_WHATSAPP_TEST_NUMBERS', '').split(','):
+        try:
+            allowed.add(phone(number))
+        except ValueError:
+            continue
+    return recipient not in allowed
+
+
 def valid_signature(raw, signature):
     secret = settings()['APP_SECRET']
     expected = 'sha256=' + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
@@ -88,16 +105,16 @@ def process_one(message_id=None):
     suppressed = not policy.get(row['purpose'], False)
     if row.get('expires_at') and row['expires_at'] <= datetime.now(timezone.utc):
         suppressed = True
-    from utils.demo_mode import side_effects_blocked
-    if side_effects_blocked(row['vendor_id']):
-        suppressed = True  # public demo cafes never message anyone
+    reason = None
+    if demo_blocked(row['vendor_id'], row['recipient']):
+        suppressed, reason = True, 'This is a demo cafe, so WhatsApp messages are not sent.'
     if row['purpose'] == 'promotions':
         consent = db.session.execute(text('SELECT 1 FROM whatsapp_contacts WHERE vendor_id=:v AND recipient=:p AND marketing_consent=true'), {'v':row['vendor_id'],'p':row['recipient']}).first()
         suppressed = suppressed or not consent
     elif row['purpose'] in ('confirmations','reminders'):
         suppressed = suppressed or not service_allowed(row['vendor_id'], row['recipient'], row['actor'])
     if opted_out or suppressed:
-        db.session.execute(text("UPDATE whatsapp_outbox SET status='suppressed',updated_at=now() WHERE id=:id"),row)
+        db.session.execute(text("UPDATE whatsapp_outbox SET status='suppressed',error=:reason,updated_at=now() WHERE id=:id"),dict(id=row['id'],reason=reason))
         from services.whatsapp_billing import refund_message
         refund_message(row['id'])
         db.session.commit()

@@ -157,7 +157,7 @@ def test_automation_consent_timing_idempotency_and_booking_link(wa):
         CREATE TABLE users(id integer,name text);
         CREATE TABLE contact_info(parent_id integer,parent_type text,phone text);
         CREATE TABLE slots(id integer,start_time time);
-        CREATE TABLE bookings(id integer,game_id integer,user_id integer,slot_id integer,custom_start_time time,status text,created_at timestamptz);
+        CREATE TABLE bookings(id integer,game_id integer,user_id integer,slot_id integer,custom_start_time time,status text,created_at timestamptz,squad_details json);
         CREATE TABLE transactions(id integer,booking_id integer,vendor_id integer,booked_date date);
         INSERT INTO available_games VALUES(1,1),(2,2);
         INSERT INTO users VALUES(1,'Alex'),(2,'Unsubscribed');
@@ -276,7 +276,7 @@ BOOKING_TABLES='''
     CREATE TABLE users(id integer,name text);
     CREATE TABLE contact_info(parent_id integer,parent_type text,phone text);
     CREATE TABLE slots(id integer,start_time time);
-    CREATE TABLE bookings(id integer,game_id integer,user_id integer,slot_id integer,custom_start_time time,status text,created_at timestamptz);
+    CREATE TABLE bookings(id integer,game_id integer,user_id integer,slot_id integer,custom_start_time time,status text,created_at timestamptz,squad_details json);
     CREATE TABLE transactions(id integer,booking_id integer,vendor_id integer,booked_date date);
     INSERT INTO available_games VALUES(1,1);
     INSERT INTO slots VALUES(1,((now() AT TIME ZONE 'Asia/Kolkata')+interval '30 minutes')::time);
@@ -465,3 +465,42 @@ def test_template_bodies_have_enough_fixed_words(wa):
         assert len(variables)==len(item['fields']),kind
         assert len(words)>=2*len(variables)+1,kind
         assert not body.startswith('{{') and not body.endswith('}}'),kind
+
+
+def test_walk_in_starting_now_gets_one_confirmation(wa,monkeypatch):
+    from services.whatsapp_automation import automate_bookings
+    sync_all_approved(wa,monkeypatch)
+    wa.db.session.execute(text(BOOKING_TABLES));wa.db.session.commit()
+    fund(wa)
+    for booking in (1,2,3,4):add_booking(wa,booking,'Alex',f'987654321{booking}')
+    # 1: walk-in already in session, 2: booked for now but not started, 3: kiosk continuation, 4: booked long ago.
+    wa.db.session.execute(text("""UPDATE whatsapp_cafe_settings SET enabled_since=now()-interval '1 day';
+        UPDATE slots SET start_time=((now() AT TIME ZONE 'Asia/Kolkata')-interval '1 minute')::time;
+        UPDATE transactions SET booked_date=(now() AT TIME ZONE 'Asia/Kolkata')::date;
+        UPDATE bookings SET created_at=now()-interval '1 minute';
+        UPDATE bookings SET status='checked_in' WHERE id IN (1,3,4);
+        UPDATE bookings SET squad_details='{"continuation_of_booking_id": 1}' WHERE id=3;
+        UPDATE bookings SET created_at=now()-interval '2 hours' WHERE id=4"""));wa.db.session.commit()
+    automate_bookings();automate_bookings()
+    rows=wa.db.session.execute(text('SELECT recipient,purpose FROM whatsapp_outbox ORDER BY recipient')).all()
+    assert [tuple(r) for r in rows]==[('919876543211','confirmations'),('919876543212','confirmations')]
+    sent=[]
+    monkeypatch.setattr(wa.service.requests,'post',lambda url,json=None,**kw:(sent.append(json['to']),SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.w'+json['to']}]}))[1])
+    while wa.service.process_one():pass
+    assert sorted(sent)==['919876543211','919876543212']  # not expired just because the session started
+
+
+def test_demo_cafe_only_messages_test_numbers(wa,monkeypatch):
+    monkeypatch.setenv('DEMO_VENDOR_IDS','1');monkeypatch.setenv('DEMO_WHATSAPP_TEST_NUMBERS',' 98765 43210, bad')
+    sync_all_approved(wa,monkeypatch);fund(wa)
+    sent=[]
+    monkeypatch.setattr(wa.service.requests,'post',lambda url,json=None,**kw:(sent.append(json['to']),SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.d'}]}))[1])
+    def send(number):
+        return wa.client.post('/api/vendor/1/whatsapp/messages',headers=wa.headers,json=dict(idempotency_key=str(uuid.uuid4()),kind='update',
+            recipient=number,message='Your PC is ready.',consent=True,consent_note='Customer asked at the desk')).json
+    assert send('+91 98765 43210')['status']=='sent'
+    blocked=send('9876543211')
+    assert blocked['status']=='suppressed' and 'demo cafe' in blocked['error']
+    assert sent==['919876543210'] and balance(wa)==99
+    monkeypatch.delenv('DEMO_WHATSAPP_TEST_NUMBERS')
+    assert send('9876543210')['status']=='suppressed'

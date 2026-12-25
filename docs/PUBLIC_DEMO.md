@@ -13,4 +13,5 @@
   `bookings/confirm`, `create_order` and `redeem-voucher` answer 404 for a demo cafe
   unless the caller is a cafe session (owner, staff or demo dashboard token).
 - **No WhatsApp.** `whatsapp_automation.enqueue` skips demo cafes and the outbox worker
-  suppresses any message queued for one.
+  suppresses any message queued for one. To test WhatsApp from a demo cafe, list Hash's own
+  numbers in `DEMO_WHATSAPP_TEST_NUMBERS` (comma separated); every other number stays blocked.
