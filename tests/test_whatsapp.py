@@ -555,7 +555,7 @@ def test_online_and_multi_slot_bookings_get_one_message_each(wa,monkeypatch):
         UPDATE transactions SET source_channel='app'"""));wa.db.session.commit()
     automate_bookings();automate_bookings()
     rows=outbox(wa)
-    assert len(rows)==1 and rows[0][0]=='hash_online_booking_confirmed' and rows[0][1][:2]==['Cafe One','Alex'] and rows[0][1][4]=='1'
+    assert len(rows)==1 and rows[0][0]=='hash_app_booking_confirmed' and rows[0][1][:2]==['Cafe One','Alex'] and rows[0][1][4]=='1'
 
 
 def test_cancellation_is_sent_once_for_upcoming_bookings(wa,monkeypatch):
