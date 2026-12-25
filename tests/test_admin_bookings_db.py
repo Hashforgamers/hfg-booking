@@ -253,3 +253,65 @@ def test_discard_input_is_checked(env):
     bid = env.book(10)
     assert env.discard([]).status_code == 400 and env.discard(["1"]).status_code == 400
     assert env.discard([bid], "cash").status_code == 400 and env.discard([bid], reason=" ").status_code == 400
+
+
+def test_split_payment_shows_the_whole_amount_it_would_refund(env):
+    bid = env.book(10, paid=60)
+    main = env.one("SELECT id FROM transactions WHERE booking_id=:b", b=bid)
+    env.fill("transactions", booking_id=bid, vendor_id=1, user_id=5, booked_date=env.tomorrow, booking_date=env.tomorrow, booking_time=time(9),
+             user_name="Asha Rao", amount=40, original_amount=40, mode_of_payment="card", payment_use_case="card", booking_type="booking",
+             settlement_status="completed", source_channel="app", reference_id=f"split:{main}")
+    env.db.session.commit()
+    assert env.get().json["bookings"][0]["refundable"] == 100
+    assert env.discard([bid], "refund").json["refund_total"] == 100
+
+
+def _all(env, path="bookings", **q):
+    return env.client.get(f"/api/admin/{path}", query_string=q, headers=H)
+
+
+def test_bookings_of_every_cafe(env):
+    a, b = env.book(10), env.book(11, vendor=2)
+    gone = env.book(12); env.discard([gone])
+    day = str(env.tomorrow)
+    r = _all(env, date=day).json
+    assert [(x["booking_id"], x["vendor_id"], x["cafe_name"]) for x in r["bookings"]] == [(gone, 1, "Cafe 1"), (b, 2, "Cafe 2"), (a, 1, "Cafe 1")]
+    assert r["total"] == 3 and r["bookings"][1]["can_discard"]
+    assert [x["booking_id"] for x in _all(env, date=day, state="discarded").json["bookings"]] == [gone]
+    assert [x["booking_id"] for x in _all(env, date=day, state="active").json["bookings"]] == [b, a]
+    assert _all(env).json["total"] == 0                      # today
+    for q in ("asha", "98765", "ASHA@example", ):
+        assert _all(env, search=q).json["total"] == 3, q
+    assert [x["booking_id"] for x in _all(env, search=f"#{a}").json["bookings"]][0] == a    # its phone may match others
+    assert _all(env, search="100%").json["total"] == 0
+    assert _all(env, date="soon").status_code == 400 and _all(env, state="x").status_code == 400
+    assert env.client.get("/api/admin/bookings").status_code == 401
+
+
+def test_refund_queue(env):
+    online, desk = env.book(10, use="payment_gateway"), env.book(11, vendor=1, use="upi")
+    env.run("UPDATE transactions SET reference_id='pay_abc' WHERE booking_id=:b", b=online); env.db.session.commit()
+    wallet = env.book(12); env.discard([wallet], "credit")
+    assert env.discard([online, desk], "refund").json["refund_total"] == 200
+    r = _all(env, "booking-refunds").json
+    assert r["counts"] == {"hash": {"count": 1, "amount": 100.0}, "cafe": {"count": 1, "amount": 100.0}}
+    assert [(x["booking_id"], x["amount"], x["payment_id"], x["customer"]["phone"]) for x in r["refunds"]] == [(online, 100.0, "pay_abc", "9876543210")]
+    assert [x["booking_id"] for x in _all(env, "booking-refunds", holder="cafe").json["refunds"]] == [desk]
+    rid = r["refunds"][0]["id"]
+
+    def act(path, **body):
+        return env.client.post(f"/api/admin/booking-refunds/{rid}/{path}", json={"actor": "Bhanu", **body}, headers=H)
+    assert act("reopen", reason="Not sent yet").status_code == 409
+    assert act("sent", reference="x").status_code == 400
+    assert act("sent", reference="rfnd_1").status_code == 200 and act("sent", reference="rfnd_1").status_code == 200
+    assert act("sent", reference="rfnd_2").status_code == 409
+    sent = _all(env, "booking-refunds", status="sent").json["refunds"]
+    assert [(x["id"], x["reference"]) for x in sent] == [(rid, "rfnd_1")]
+    assert _all(env, "booking-refunds").json["counts"]["hash"]["count"] == 0
+    labels = {x["booking_id"]: x["payment"]["label"] for x in env.get(view="discarded").json["bookings"]}
+    assert labels[online] == "Refunded ₹100" and labels[desk] == "Refund of ₹100 pending"
+    assert env.one("SELECT count(*) FROM cafe_activity_audit WHERE action='hash_admin.refund_sent'") == 1
+    assert act("reopen", reason="Bank returned it").status_code == 200
+    assert _all(env, "booking-refunds").json["counts"]["hash"]["count"] == 1
+    paid = env.one("SELECT id FROM transactions WHERE booking_id=:b AND amount>0", b=online)
+    assert env.client.post(f"/api/admin/booking-refunds/{paid}/sent", json={"reference": "rfnd_1"}, headers=H).status_code == 404
