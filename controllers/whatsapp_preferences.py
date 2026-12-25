@@ -22,7 +22,7 @@ def cafe_preferences(vendor_id):
             body={k:v for k,v in body.items() if k in DEFAULTS or k not in READ_ONLY}
             if set(body)-set(DEFAULTS):raise ValueError('Unknown preference')
             prefs={**preferences(vendor_id),**body}
-            for key in ('confirmations','reminders','updates','promotions','booking_link'):
+            for key in (k for k,v in DEFAULTS.items() if type(v) is bool):
                 if type(prefs[key]) is not bool:raise ValueError('Invalid switch value')
             if type(prefs['reminder_minutes']) is not int or not 5<=prefs['reminder_minutes']<=1440:raise ValueError('Reminder lead time must be 5–1440 minutes.')
             if not isinstance(prefs['booking_url'],str):raise ValueError('Invalid booking link')

@@ -14,45 +14,103 @@ from db.extensions import db
 
 WEBSITE_URL = 'https://www.hashforgamers.com'
 
-# Values the platform can fill in. "message" is the cafe's own text for updates and offers.
-FIELD_TOKENS = {'customer', 'cafe', 'booking_id', 'date', 'time', 'date and time', 'booking_url', 'message'}
+# Values the platform can fill in. "message" is the cafe's own text for updates, offers and campaigns.
+FIELD_TOKENS = {'customer', 'cafe', 'booking_id', 'date', 'time', 'date and time', 'booking_url', 'message',
+                'amount', 'payment', 'plan', 'valid_until', 'due_date'}
 
+# The sender name on WhatsApp is always Hash for Gamers, so every message opens with the cafe's own name.
+# Meta rules to keep in mind: a body may not start or end with a variable, short bodies may not hold
+# many variables, and an approved body cannot change without a new review, so a rewrite needs a new name.
 CATALOG = {
     'confirmation': dict(
-        purpose='confirmations', title='Booking confirmations', category='UTILITY',
-        description='Sent as soon as a gamer’s booking is confirmed.',
-        template='hash_booking_confirmed', language='en',
-        fields=['customer', 'cafe', 'date', 'time', 'booking_id'],
-        body='Hi {{1}}, your booking at {{2}} is confirmed for {{3}} at {{4}}. Booking ID: {{5}}. See you soon!'),
+        purpose='confirmations', title='Booking confirmations (front desk)', category='UTILITY',
+        description='Sent as soon as you book a gamer from the dashboard, walk-ins included.',
+        template='hash_desk_booking_confirmed', language='en',
+        fields=['cafe', 'customer', 'date', 'time', 'booking_id'],
+        body='Booking confirmed at *{{1}}*\n\nDear {{2}},\n\nYour gaming session has been booked by our front desk.\n\n'
+             'Date: {{3}}\nTime: {{4}}\nBooking ID: {{5}}\n\nWe look forward to hosting you.'),
+    'app_confirmation': dict(
+        purpose='confirmations', title='Booking confirmations (Hash app and booking link)', category='UTILITY',
+        description='Sent as soon as an online booking is confirmed.',
+        template='hash_online_booking_confirmed', language='en',
+        fields=['cafe', 'customer', 'date', 'time', 'booking_id'],
+        body='Booking confirmed at *{{1}}*\n\nDear {{2}},\n\nThank you for booking online. Your slot is reserved.\n\n'
+             'Date: {{3}}\nTime: {{4}}\nBooking ID: {{5}}\n\nPlease show this Booking ID at the front desk when you arrive.'),
     'reminder': dict(
         purpose='reminders', title='Session reminders', category='UTILITY',
-        description='A friendly nudge before the session starts, so fewer gamers miss their slot.',
-        template='hash_booking_reminder', language='en',
-        fields=['customer', 'cafe', 'time', 'booking_id'],
-        body='Hi {{1}}, a quick reminder that your gaming session at {{2}} starts at {{3}} (booking {{4}}). Please arrive a few minutes early.'),
+        description='A reminder before the session starts, so fewer gamers miss their slot.',
+        template='hash_session_reminder', language='en',
+        fields=['cafe', 'customer', 'date', 'time', 'booking_id'],
+        body='Session reminder from *{{1}}*\n\nDear {{2}},\n\nThis is a reminder of your upcoming gaming session.\n\n'
+             'Date: {{3}}\nTime: {{4}}\nBooking ID: {{5}}\n\nPlease arrive a few minutes early so that you can start on time.'),
+    'cancellation': dict(
+        purpose='cancellations', title='Booking cancellations', category='UTILITY',
+        description='Sent when a confirmed booking is cancelled before it starts.',
+        template='hash_booking_cancelled', language='en',
+        fields=['cafe', 'customer', 'date', 'time', 'booking_id'],
+        body='Booking cancelled at *{{1}}*\n\nDear {{2}},\n\nThe following booking has been cancelled.\n\n'
+             'Date: {{3}}\nTime: {{4}}\nBooking ID: {{5}}\n\nFor any question about this cancellation or a refund, please contact the cafe with your Booking ID.'),
+    'invoice': dict(
+        purpose='invoices', title='Session bills', category='UTILITY',
+        description='Sent after the session ends and the bill is fully paid, with the final amount.',
+        template='hash_session_bill', language='en',
+        fields=['cafe', 'customer', 'booking_id', 'date and time', 'amount', 'payment'],
+        body='Bill summary from *{{1}}*\n\nDear {{2}},\n\nThank you for your visit. Your payment has been received in full.\n\n'
+             'Booking ID: {{3}}\nSession: {{4}}\nAmount paid: {{5}}\nPayment method: {{6}}\n\n'
+             'Please keep this message for your records. For a tax invoice, please contact the cafe.'),
+    'membership': dict(
+        purpose='memberships', title='Membership and pass activation', category='UTILITY',
+        description='Sent when a gamer buys a membership or a pass.',
+        template='hash_membership_active', language='en',
+        fields=['cafe', 'customer', 'plan', 'valid_until', 'amount'],
+        body='Membership details from *{{1}}*\n\nDear {{2}},\n\nThank you for your purchase. Your plan is confirmed.\n\n'
+             'Plan: {{3}}\nValid until: {{4}}\nAmount paid: {{5}}\n\nPlease share your registered mobile number at the front desk to use your benefits.'),
+    'membership_expiry': dict(
+        purpose='memberships', title='Membership and pass expiry', category='UTILITY',
+        description='Sent once, up to 3 days before a membership or a pass ends.',
+        template='hash_membership_expiring', language='en',
+        fields=['cafe', 'customer', 'plan', 'valid_until'],
+        body='Membership notice from *{{1}}*\n\nDear {{2}},\n\nYour current plan is about to end.\n\n'
+             'Plan: {{3}}\nValid until: {{4}}\n\nPlease use any remaining benefits before this date. For help with your plan, please contact the front desk.'),
+    'credit_due': dict(
+        purpose='credit_dues', title='Credit payment reminders', category='UTILITY',
+        description='Sent on the due date to gamers who play on monthly credit and still owe money.',
+        template='hash_credit_payment_due', language='en',
+        fields=['cafe', 'customer', 'amount', 'due_date'],
+        body='Payment reminder from *{{1}}*\n\nDear {{2}},\n\nA payment is due on your gaming credit account.\n\n'
+             'Amount due: {{3}}\nDue date: {{4}}\n\nPlease pay at the front desk. If you have already paid, please ignore this message.'),
     'booking_link': dict(
         purpose='booking_link', title='Instant booking-link replies', category='UTILITY',
         description='When a gamer messages BOOK with your code, they get your booking page right away.',
-        template='hash_booking_link', language='en',
+        template='hash_booking_page', language='en',
         fields=['cafe', 'booking_url'],
-        body='Thanks for messaging {{1}}! Pick your slot and pay online here: {{2}} We look forward to seeing you.'),
+        body='Thank you for contacting *{{1}}*.\n\nHere is the booking page you asked for:\n{{2}}\n\n'
+             'You can check live availability, choose your slot and confirm your booking there.'),
     'update': dict(
         purpose='updates', title='Customer updates', category='UTILITY',
-        description='Send a gamer a one-off note, like a delay, a change or a thank-you.',
-        template='hash_cafe_update', language='en',
-        fields=['customer', 'cafe', 'message'],
-        # Meta refuses short bodies with many variables, so keep plenty of fixed words here.
-        body='Hi {{1}}, here is an update about your visit or booking at {{2}}: {{3}} Thank you for gaming with us!'),
+        description='Send a gamer a one-off note, like a delay or a change.',
+        template='hash_visit_update', language='en',
+        fields=['cafe', 'customer', 'message'],
+        body='Update from *{{1}}*\n\nDear {{2}},\n\nWe have an update about your visit or booking:\n\n{{3}}\n\n'
+             'If you have any question, please contact the front desk. Thank you for your understanding.'),
     'promotion': dict(
-        purpose='promotions', title='Offers and promotions', category='MARKETING',
-        description='Share offers with gamers who agreed to hear about them.',
-        template='hash_cafe_offer', language='en',
-        fields=['customer', 'cafe', 'message', 'booking_url'],
-        body='Hi {{1}}, {{2}} has something special for you: {{3}} Book your slot here: {{4}} Reply STOP to stop offers.'),
+        purpose='promotions', title='Offers', category='MARKETING',
+        description='Send one offer to a gamer who agreed to hear about them.',
+        template='hash_special_offer', language='en',
+        fields=['cafe', 'customer', 'message', 'booking_url'],
+        body='A special offer from *{{1}}*\n\nDear {{2}},\n\nWe are pleased to share this offer with you:\n\n{{3}}\n\n'
+             'Book your slot: {{4}}\n\nReply STOP if you do not wish to receive offers.'),
+    'campaign': dict(
+        purpose='promotions', title='Campaigns', category='MARKETING',
+        description='Used when you message a group of gamers from the Gamers page.',
+        template='hash_cafe_campaign', language='en',
+        fields=['cafe', 'customer', 'message', 'booking_url'],
+        body='News from *{{1}}*\n\nDear {{2}},\n\n{{3}}\n\nReserve your place here: {{4}}\n\n'
+             'We look forward to welcoming you. Reply STOP if you do not wish to receive these messages.'),
 }
 KINDS = tuple(CATALOG)
 
-# Ready-made campaign texts. They fill the offer message slot of the approved offer template,
+# Ready-made campaign texts. They fill the message slot of the approved campaign template,
 # so new campaign ideas never need another Meta approval. [Brackets] are filled by the cafe.
 CAMPAIGN_PRESETS = [
     dict(id='weekend', title='Weekend offer', audience='regulars',
@@ -69,7 +127,8 @@ CAMPAIGN_PRESETS = [
 FOOTER = 'Hash for Gamers'
 SAMPLE = {'customer': 'Rahul', 'cafe': 'Your Cafe', 'booking_id': '10234', 'date': 'Sat, 6 Dec', 'time': '7:30 PM',
           'date and time': 'Sat, 6 Dec, 7:30 PM', 'booking_url': WEBSITE_URL + '/book/your-cafe-1',
-          'message': 'Tonight’s tournament starts at 8 PM.'}
+          'message': 'Tonight’s tournament starts at 8 PM.', 'amount': '₹250', 'payment': 'UPI', 'plan': 'Pro Monthly',
+          'valid_until': 'Mon, 5 Jan', 'due_date': 'Fri, 5 Dec'}
 
 
 def _settings():
@@ -193,6 +252,11 @@ def format_date(value):
     if isinstance(value, date):
         return value.strftime('%a, ') + str(value.day) + value.strftime(' %b')
     return str(value)
+
+
+def format_money(value):
+    value = round(float(value or 0), 2)
+    return f'₹{value:,.0f}' if value == int(value) else f'₹{value:,.2f}'
 
 
 def format_time(value):

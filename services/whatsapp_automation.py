@@ -16,11 +16,22 @@ from services import whatsapp_catalog as catalog
 # Booking updates are on by default: every cafe gets confirmations, reminders and booking-link
 # replies as soon as it has message credits, without any setup.
 DEFAULTS={'confirmations':True,'reminders':True,'updates':True,'promotions':False,'booking_link':True,
+          # Newer messages start off, so a cafe only spends credits on them after choosing to.
+          'cancellations':False,'invoices':False,'memberships':False,'credit_dues':False,
           'reminder_minutes':60,'confirmation_template':'','reminder_template':'','booking_template':'','booking_url':''}
 TOKENS={'customer','cafe','booking_id','date','time','date and time','booking_url'}
 # A walk-in often starts the minute it is booked, so its confirmation may go out this long after booking.
 WALK_IN_WINDOW=timedelta(minutes=15)
-KIND_FOR={'confirmation':'confirmation','reminder':'reminder','booking':'booking_link'}
+KIND_FOR={'booking':'booking_link'}
+# Bookings gamers make themselves; everything else was made by the cafe's staff or kiosk.
+ONLINE_CHANNELS={'app','web','website','booking_link'}
+# A longer visit is saved as one booking per slot. This drops every part except the first, so a gamer
+# gets one message per visit.
+FIRST_PART='''NOT EXISTS (SELECT 1 FROM bookings p JOIN transactions pt ON pt.booking_id=p.id LEFT JOIN slots ps ON ps.id=p.slot_id
+                WHERE p.user_id=b.user_id AND p.game_id=b.game_id AND p.id<>b.id AND pt.booked_date=t.booked_date
+                  AND p.created_at BETWEEN b.created_at-interval '1 minute' AND b.created_at+interval '1 minute'
+                  AND COALESCE(p.custom_end_time,ps.end_time)=COALESCE(b.custom_start_time,s.start_time)
+                  AND CASE WHEN b.status='cancelled' THEN p.status='cancelled' ELSE p.status IN ('confirmed','checked_in','completed') END)'''
 
 
 def preferences(vendor):
@@ -65,7 +76,7 @@ def template_for(kind,prefs,status_rows=None,legacy=None):
     if chosen:
         t=next((t for t in legacy if t['name']+':'+t['language']==chosen),None)
         if t:return t
-    catalog_kind=KIND_FOR[kind]
+    catalog_kind=KIND_FOR.get(kind,kind)
     if not catalog.ready(catalog_kind,status_rows,legacy):return None
     item=catalog.entry(catalog_kind)
     return {'name':item['template'],'language':item['language'],'fields':item['fields']}
@@ -87,8 +98,8 @@ def automate_bookings():
         prefs=preferences(vendor)
         if not (prefs['confirmations'] or prefs['reminders']):continue
         # Persisted confirmed bookings only; pending payments never trigger confirmations.
-        rows=db.session.execute(text('''SELECT DISTINCT ON (b.id) b.id,b.created_at,u.name,ci.phone,v.cafe_name,
-            t.booked_date,COALESCE(b.custom_start_time,s.start_time) AS start_time,b.status,
+        rows=db.session.execute(text(f'''SELECT DISTINCT ON (b.id) b.id,b.created_at,u.name,ci.phone,v.cafe_name,
+            t.booked_date,COALESCE(b.custom_start_time,s.start_time) AS start_time,b.status,t.source_channel,
             b.created_at>now()-make_interval(mins=>:window) AS just_booked
             FROM bookings b JOIN available_games a ON a.id=b.game_id JOIN vendors v ON v.id=a.vendor_id
             JOIN users u ON u.id=b.user_id JOIN contact_info ci ON ci.parent_id=u.id AND ci.parent_type='user'
@@ -98,6 +109,7 @@ def automate_bookings():
                 -- Walk-ins that start right away are already in session; kiosk continuations are not new bookings.
                 OR (b.status='checked_in' AND b.created_at>now()-make_interval(mins=>:window)
                     AND b.squad_details->>'continuation_of_booking_id' IS NULL))
+              AND {FIRST_PART}
               AND t.booked_date BETWEEN (now() AT TIME ZONE 'Asia/Kolkata')::date AND (now() AT TIME ZONE 'Asia/Kolkata')::date+3
             ORDER BY b.id,t.id DESC LIMIT 1000'''),{'v':vendor,'window':int(WALK_IN_WINDOW.total_seconds()//60)}).mappings().all()
         for row in rows:
@@ -107,7 +119,7 @@ def automate_bookings():
             contact=db.session.execute(text('SELECT consent_note FROM whatsapp_contacts WHERE vendor_id=:v AND recipient=:p AND service_consent=true'),{'v':vendor,'p':recipient}).first()
             note=contact[0] if contact else 'Booked through Hash; booking updates are covered by the Hash booking terms.'
             start=datetime.combine(row['booked_date'],row['start_time'])
-            first_name=(row['name'] or '').strip().split(' ')[0] or 'there'
+            first_name=(row['name'] or '').strip().split(' ')[0] or 'Gamer'
             day=catalog.format_date(row['booked_date']);clock=catalog.format_time(row['start_time'])
             tokens={'customer':first_name,'cafe':row['cafe_name'],'booking_id':str(row['id']),
                 'date':day,'time':clock,'date and time':f'{day}, {clock}',
@@ -117,7 +129,9 @@ def automate_bookings():
                 if kind=='confirmation' and not (prefs['confirmations'] and row['created_at']>=policy['enabled_since'] and (start>now or row['just_booked'])):continue
                 if kind=='reminder' and row['status']!='confirmed':continue
                 if kind=='reminder' and not (prefs['reminders'] and 0<(start-now).total_seconds()<=prefs['reminder_minutes']*60):continue
-                template=template_for(kind,prefs,status_rows,legacy)
+                online=kind=='confirmation' and str(row['source_channel'] or '').lower() in ONLINE_CHANNELS
+                template=(template_for('confirmation',prefs,status_rows,legacy) if online and prefs['confirmation_template'] else None) \
+                    or template_for('app_confirmation' if online else kind,prefs,status_rows,legacy)
                 if not template:continue
                 values=[str(tokens.get(field.lower(),'')) for field in template['fields']]
                 if any(not v for v in values):continue

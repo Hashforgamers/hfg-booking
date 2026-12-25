@@ -111,7 +111,7 @@ def process_one(message_id=None):
     if row['purpose'] == 'promotions':
         consent = db.session.execute(text('SELECT 1 FROM whatsapp_contacts WHERE vendor_id=:v AND recipient=:p AND marketing_consent=true'), {'v':row['vendor_id'],'p':row['recipient']}).first()
         suppressed = suppressed or not consent
-    elif row['purpose'] in ('confirmations','reminders'):
+    elif row['purpose'] in ('confirmations','reminders','cancellations','invoices','memberships','credit_dues'):
         suppressed = suppressed or not service_allowed(row['vendor_id'], row['recipient'], row['actor'])
     if opted_out or suppressed:
         db.session.execute(text("UPDATE whatsapp_outbox SET status='suppressed',error=:reason,updated_at=now() WHERE id=:id"),dict(id=row['id'],reason=reason))

@@ -156,9 +156,11 @@ def test_automation_consent_timing_idempotency_and_booking_link(wa):
         CREATE TABLE available_games(id integer, vendor_id integer);
         CREATE TABLE users(id integer,name text);
         CREATE TABLE contact_info(parent_id integer,parent_type text,phone text);
-        CREATE TABLE slots(id integer,start_time time);
-        CREATE TABLE bookings(id integer,game_id integer,user_id integer,slot_id integer,custom_start_time time,status text,created_at timestamptz,squad_details json);
-        CREATE TABLE transactions(id integer,booking_id integer,vendor_id integer,booked_date date);
+        CREATE TABLE slots(id integer,start_time time,end_time time);
+        CREATE TABLE bookings(id integer,game_id integer,user_id integer,slot_id integer,custom_start_time time,status text,created_at timestamptz,squad_details json,custom_end_time time,updated_at timestamptz);
+        CREATE TABLE transactions(id integer,booking_id integer,vendor_id integer,booked_date date,source_channel text DEFAULT 'dashboard',
+        amount float DEFAULT 60,total_with_tax float DEFAULT 0,settlement_status text DEFAULT 'completed',payment_use_case text DEFAULT 'upi',
+        mode_of_payment text DEFAULT 'upi',created_at timestamp DEFAULT (now() AT TIME ZONE 'UTC'),updated_at timestamp DEFAULT (now() AT TIME ZONE 'UTC'));
         INSERT INTO available_games VALUES(1,1),(2,2);
         INSERT INTO users VALUES(1,'Alex'),(2,'Unsubscribed');
         INSERT INTO contact_info VALUES(1,'user','9876543210'),(2,'user','9876543211');
@@ -275,9 +277,11 @@ BOOKING_TABLES='''
     CREATE TABLE available_games(id integer, vendor_id integer);
     CREATE TABLE users(id integer,name text);
     CREATE TABLE contact_info(parent_id integer,parent_type text,phone text);
-    CREATE TABLE slots(id integer,start_time time);
-    CREATE TABLE bookings(id integer,game_id integer,user_id integer,slot_id integer,custom_start_time time,status text,created_at timestamptz,squad_details json);
-    CREATE TABLE transactions(id integer,booking_id integer,vendor_id integer,booked_date date);
+    CREATE TABLE slots(id integer,start_time time,end_time time);
+    CREATE TABLE bookings(id integer,game_id integer,user_id integer,slot_id integer,custom_start_time time,status text,created_at timestamptz,squad_details json,custom_end_time time,updated_at timestamptz);
+    CREATE TABLE transactions(id integer,booking_id integer,vendor_id integer,booked_date date,source_channel text DEFAULT 'dashboard',
+        amount float DEFAULT 60,total_with_tax float DEFAULT 0,settlement_status text DEFAULT 'completed',payment_use_case text DEFAULT 'upi',
+        mode_of_payment text DEFAULT 'upi',created_at timestamp DEFAULT (now() AT TIME ZONE 'UTC'),updated_at timestamp DEFAULT (now() AT TIME ZONE 'UTC'));
     INSERT INTO available_games VALUES(1,1);
     INSERT INTO slots VALUES(1,((now() AT TIME ZONE 'Asia/Kolkata')+interval '30 minutes')::time);
 '''
@@ -330,8 +334,8 @@ def test_cafe_needs_no_template_setup(wa,monkeypatch):
               message='Your PC is ready.\nSee you!',consent=True,consent_note='Customer asked at the desk')
     result=wa.client.post('/api/vendor/1/whatsapp/messages',json=body,headers=wa.headers)
     assert result.status_code==202 and result.json['status']=='sent'
-    assert sent[-1]['to']=='919876543210' and sent[-1]['template']['name']=='hash_cafe_update'
-    assert [p['text'] for p in sent[-1]['template']['components'][0]['parameters']]==['Alex','Cafe One','Your PC is ready. See you!']
+    assert sent[-1]['to']=='919876543210' and sent[-1]['template']['name']=='hash_visit_update'
+    assert [p['text'] for p in sent[-1]['template']['components'][0]['parameters']]==['Cafe One','Alex','Your PC is ready. See you!']
     # Offers are off by default; turning them on and ticking consent in the form is enough.
     offer=dict(body,idempotency_key=str(uuid.uuid4()),kind='promotion',message='20% off this weekend')
     assert wa.client.post('/api/vendor/1/whatsapp/messages',json=offer,headers=wa.headers).status_code==409
@@ -353,9 +357,9 @@ def test_booking_updates_start_with_first_pack_and_respect_revocation(wa,monkeyp
     wa.client.put('/api/vendor/1/whatsapp/contacts',json=dict(recipient='9876543211',service_consent=False,marketing_consent=False,consent_note='Asked us not to message'),headers=wa.headers)
     automate_bookings();automate_bookings()
     rows=wa.db.session.execute(text("SELECT recipient,template,parameters FROM whatsapp_outbox ORDER BY template")).all()
-    assert [(r[0],r[1]) for r in rows]==[('919876543210','hash_booking_confirmed'),('919876543210','hash_booking_reminder')]
+    assert [(r[0],r[1]) for r in rows]==[('919876543210','hash_desk_booking_confirmed'),('919876543210','hash_session_reminder')]
     confirmation=rows[0][2]
-    assert confirmation[0]=='Alex' and confirmation[1]=='Cafe One' and confirmation[3].endswith(('AM','PM')) and confirmation[4]=='1'
+    assert confirmation[0]=='Cafe One' and confirmation[1]=='Alex' and confirmation[3].endswith(('AM','PM')) and confirmation[4]=='1'
     assert balance(wa)==98
     msg={'id':'inbound-9','from':'919876543299','text':{'body':'book #1'}}
     assert webhook(wa,{'messages':[msg]}).status_code==200
@@ -391,7 +395,7 @@ def test_campaign_checks_numbers_before_charging(wa,monkeypatch):
     result=wa.client.post('/api/vendor/1/whatsapp/campaigns',json=body,headers=wa.headers)
     assert result.status_code==202 and result.json['queued']==2 and balance(wa)==3
     assert sorted(m['to'] for m in sent)==['919812345678','919833333333']
-    assert sent[0]['template']['name']=='hash_cafe_offer' and sent[0]['template']['components'][0]['parameters'][0]['text'] in ('Asha','Vik')
+    assert sent[0]['template']['name']=='hash_cafe_campaign' and sent[0]['template']['components'][0]['parameters'][1]['text'] in ('Asha','Vik')
     # Same click again does not charge twice; a new campaign today skips the same gamers.
     assert wa.client.post('/api/vendor/1/whatsapp/campaigns',json=body,headers=wa.headers).json['already_sent'] is True
     again=wa.client.post('/api/vendor/1/whatsapp/campaigns/check',json={'recipients':recipients},headers=wa.headers).json
@@ -438,7 +442,7 @@ def test_dispatcher_unlocks_approved_templates(wa,monkeypatch):
     age(6);state['down']=False;dispatch()
     assert len(calls)==3 and catalog.ready('update')
     age(6);dispatch();assert len(calls)==3  # all approved: slow schedule
-    age(361);state['rows'][3]=dict(state['rows'][3],status='PAUSED');dispatch()
+    age(361);state['rows']=[dict(r,status='PAUSED') if r['name']=='hash_visit_update' else r for r in state['rows']];dispatch()
     assert len(calls)==4 and not catalog.ready('update')
     names=[r['name'] for r in wa.client.get('/api/admin/whatsapp/operations',headers={'x-admin-key':'admin-test-key'}).json['webhook_checks']]
     assert 'template_status' not in names
@@ -504,3 +508,122 @@ def test_demo_cafe_only_messages_test_numbers(wa,monkeypatch):
     assert sent==['919876543210'] and balance(wa)==99
     monkeypatch.delenv('DEMO_WHATSAPP_TEST_NUMBERS')
     assert send('9876543210')['status']=='suppressed'
+
+
+EVENT_TABLES="""
+    CREATE TABLE gamer_memberships(id integer,vendor_id integer,user_id integer,plan jsonb,starts_on date,ends_on date,price integer,status text DEFAULT 'active',created_at timestamptz DEFAULT now());
+    CREATE TABLE cafe_passes(id integer,vendor_id integer,name text,price float);
+    CREATE TABLE user_passes(id integer,user_id integer,cafe_pass_id integer,purchased_at timestamp,is_active boolean,valid_from date,valid_to date);
+    CREATE TABLE monthly_credit_accounts(id integer,vendor_id integer,user_id integer,outstanding_amount float,is_active boolean,customer_name text,whatsapp_number text,phone_number text);
+    CREATE TABLE monthly_credit_ledgers(id integer,account_id integer,entry_type text,amount float,due_date date);
+"""
+
+
+def events(wa,monkeypatch,**prefs):
+    """Approved templates, credits, the event tables and the events module, with daytime hours ignored."""
+    sync_all_approved(wa,monkeypatch);fund(wa)
+    wa.db.session.execute(text(BOOKING_TABLES+EVENT_TABLES));wa.db.session.commit()
+    if prefs:assert wa.client.put('/api/vendor/1/whatsapp/preferences',json=prefs,headers=wa.headers).status_code==200
+    monkeypatch.delitem(sys.modules,'services.whatsapp_events',raising=False)
+    module=importlib.import_module('services.whatsapp_events')
+    monkeypatch.setattr(module,'DAYTIME',range(24))
+    return module
+
+
+def outbox(wa):
+    return [tuple(r) for r in wa.db.session.execute(text('SELECT template,parameters FROM whatsapp_outbox ORDER BY template,parameters::text'))]
+
+
+def test_new_event_messages_start_off(wa,monkeypatch):
+    module=events(wa,monkeypatch)
+    add_booking(wa,1,'Alex','9876543210')
+    wa.db.session.execute(text("UPDATE bookings SET status='cancelled',updated_at=now()"));wa.db.session.commit()
+    module.automate_events()
+    assert outbox(wa)==[]
+
+
+def test_online_and_multi_slot_bookings_get_one_message_each(wa,monkeypatch):
+    from services.whatsapp_automation import automate_bookings
+    events(wa,monkeypatch,reminders=False)
+    wa.db.session.execute(text("UPDATE whatsapp_cafe_settings SET enabled_since=now()-interval '1 day'"))
+    add_booking(wa,1,'Alex','9876543210')
+    # Alex's second hour of the same visit is stored as another booking.
+    wa.db.session.execute(text("""UPDATE slots SET end_time=start_time+interval '1 hour';
+        INSERT INTO slots SELECT 2,end_time,end_time+interval '1 hour' FROM slots WHERE id=1;
+        INSERT INTO bookings SELECT 2,1,1,2,NULL,status,created_at FROM bookings WHERE id=1;
+        INSERT INTO transactions SELECT 2,2,1,booked_date FROM transactions WHERE id=1;
+        UPDATE transactions SET source_channel='app'"""));wa.db.session.commit()
+    automate_bookings();automate_bookings()
+    rows=outbox(wa)
+    assert len(rows)==1 and rows[0][0]=='hash_online_booking_confirmed' and rows[0][1][:2]==['Cafe One','Alex'] and rows[0][1][4]=='1'
+
+
+def test_cancellation_is_sent_once_for_upcoming_bookings(wa,monkeypatch):
+    module=events(wa,monkeypatch,cancellations=True)
+    for booking in (1,2,3):add_booking(wa,booking,'Alex',f'987654321{booking}')
+    # 1 was just cancelled, 2 was cancelled long ago, 3 is still on.
+    wa.db.session.execute(text("""UPDATE bookings SET status='cancelled',updated_at=now() WHERE id=1;
+        UPDATE bookings SET status='cancelled',updated_at=now()-interval '3 hours' WHERE id=2"""));wa.db.session.commit()
+    module.automate_events();module.automate_events()
+    rows=outbox(wa)
+    assert [(t,p[4]) for t,p in rows]==[('hash_booking_cancelled','1')] and balance(wa)==99
+
+
+def test_bill_covers_the_visit_once_it_is_over_and_paid(wa,monkeypatch):
+    module=events(wa,monkeypatch,invoices=True)
+    add_booking(wa,1,'Alex','9876543210')
+    day=module.datetime(2026,12,20,18,0)
+    wa.db.session.execute(text("""UPDATE slots SET start_time='14:00',end_time='15:00';INSERT INTO slots VALUES(2,'15:00','16:00');
+        INSERT INTO bookings SELECT 2,1,1,2,NULL,'checked_in',created_at FROM bookings WHERE id=1;
+        INSERT INTO transactions(id,booking_id,vendor_id,amount,payment_use_case,settlement_status) VALUES(2,2,1,1200.5,'cash','completed'),(3,2,1,40,'upi','pending');
+        UPDATE transactions SET booked_date='2026-12-20',created_at='2026-12-20 08:30',updated_at='2026-12-20 08:30'"""));wa.db.session.commit()
+    def found(now):return [(ref,tokens) for _,ref,_,tokens in module.bills(1,now)]
+    assert found(day.replace(hour=17))==[]  # food is still unpaid
+    wa.db.session.execute(text("UPDATE transactions SET settlement_status='completed' WHERE id=3"));wa.db.session.commit()
+    assert found(day.replace(hour=15,minute=30))==[]  # still playing the second hour
+    assert found(day.replace(hour=17))==[(1,{'booking_id':'1','amount':'₹1,300.50','payment':'UPI + Cash','date and time':'Sun, 20 Dec, 2:00 PM to 4:00 PM'})]
+    assert found(day.replace(hour=19))==[]  # too late, for example when a cafe turns bills on
+    wa.db.session.execute(text("UPDATE transactions SET updated_at='2026-12-20 13:00' WHERE id=3"));wa.db.session.commit()
+    assert len(found(day.replace(hour=19)))==1  # paid at 6:30 PM
+
+
+def test_membership_pass_and_credit_messages(wa,monkeypatch):
+    module=events(wa,monkeypatch,memberships=True,credit_dues=True)
+    wa.db.session.execute(text("""INSERT INTO users VALUES(1,'Asha K'),(2,'Vik'),(3,'Ravi');
+        INSERT INTO contact_info VALUES(1,'user','9876543211'),(2,'user','9876543212'),(3,'user','9876543213');
+        INSERT INTO gamer_memberships(id,vendor_id,user_id,plan,starts_on,ends_on,price,created_at) VALUES
+            (1,1,1,'{"name":"Pro"}',current_date,current_date+30,999,now()),
+            (2,1,2,'{"name":"Basic"}',current_date-28,current_date+1,499,now()-interval '28 days'),
+            (3,1,3,'{"name":"Basic"}',current_date-28,current_date+1,499,now()-interval '28 days'),
+            (4,1,3,'{"name":"Basic"}',current_date+2,current_date+32,499,now()-interval '1 day');
+        INSERT INTO cafe_passes VALUES(1,1,'Day Pass',200);
+        INSERT INTO user_passes VALUES(1,2,1,now() AT TIME ZONE 'UTC',true,current_date,current_date+1);
+        INSERT INTO monthly_credit_accounts VALUES(1,1,1,500,true,'Asha','9876543299',NULL),(2,1,2,0,true,NULL,NULL,NULL);
+        INSERT INTO monthly_credit_ledgers VALUES(1,1,'charge',700,(now() AT TIME ZONE 'Asia/Kolkata')::date),(2,1,'payment',200,NULL),(3,2,'charge',50,(now() AT TIME ZONE 'Asia/Kolkata')::date)"""));wa.db.session.commit()
+    module.automate_events();module.automate_events()
+    rows=outbox(wa)
+    assert [(t,p[1],p[2]) for t,p in rows]==[('hash_credit_payment_due','Asha','₹500'),('hash_membership_active','Asha','Pro'),
+        ('hash_membership_active','Vik','Day Pass'),('hash_membership_expiring','Vik','Basic')]
+    assert all(p[0]=='Cafe One' for _,p in rows) and balance(wa)==96
+
+
+def test_broken_event_source_does_not_stop_the_others(wa,monkeypatch):
+    module=events(wa,monkeypatch,memberships=True,cancellations=True)
+    add_booking(wa,1,'Alex','9876543210')
+    wa.db.session.execute(text("DROP TABLE user_passes;UPDATE bookings SET status='cancelled',updated_at=now()"));wa.db.session.commit()
+    monkeypatch.setattr(module,'SOURCES',{k:module.SOURCES[k] for k in ('memberships','cancellations')})
+    module.automate_events()
+    assert [t for t,_ in outbox(wa)]==['hash_booking_cancelled']
+
+
+def test_every_message_opens_with_the_cafe_name():
+    source=(ROOT/'services/whatsapp_catalog.py').read_text()
+    import ast
+    tree=next(n for n in ast.parse(source).body if isinstance(n,ast.Assign) and n.targets[0].id=='CATALOG')
+    for item in tree.value.values:
+        values={k.arg:ast.literal_eval(k.value) for k in item.keywords}
+        body,fields=values['body'],values['fields']
+        assert fields[0]=='cafe' and '*{{1}}*' in body.split('\n')[0]
+        assert not body.startswith('{{') and not body.rstrip('.!').endswith('}}') and len(body)<=1024
+        assert sorted(set(__import__('re').findall(r'\{\{(\d+)\}\}',body)),key=int)==[str(i+1) for i in range(len(fields))]
+        assert values['category'] in ('UTILITY','MARKETING')
