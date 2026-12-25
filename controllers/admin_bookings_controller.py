@@ -1,4 +1,4 @@
-"""Super admin > cafe > Bookings: list, change time or station, discard.
+"""Super admin > Bookings (all cafes, one cafe) and Refunds: list, change time or station, discard, mark refunds sent.
 
 Called by hfg-onboard with the shared SUPER_ADMIN_API_KEY; the console's role checks and
 its audit log live there. Nothing here is reachable with a cafe or gamer token.
@@ -11,6 +11,7 @@ from sqlalchemy import text
 from controllers.whatsapp_payments import admin
 from db.extensions import db
 from services import admin_bookings as service
+from services import admin_refunds
 from services.admin_bookings import AdminBookingError
 
 admin_bookings = Blueprint("admin_bookings", __name__)
@@ -66,6 +67,49 @@ def _int(value, message):
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise AdminBookingError(message, 400, "invalid")
     return value
+
+
+def _line(value, low, high, message):
+    value = " ".join(str(value or "").split())
+    if not low <= len(value) <= high:
+        raise AdminBookingError(message, 400, "invalid")
+    return value
+
+
+@admin_bookings.get("/admin/bookings")
+@admin
+def search_bookings():
+    """Every cafe: ?date=2026-12-25 (today by default) or ?search=name, phone, email, booking ID or code."""
+    day = request.args.get("date")
+    return jsonify(success=True, **service.search_bookings(
+        request.args.get("search"), _day(day) if day else None, request.args.get("state") or "all", request.args.get("page", 1, type=int) or 1))
+
+
+@admin_bookings.get("/admin/booking-refunds")
+@admin
+def list_refunds():
+    return jsonify(success=True, **admin_refunds.list_refunds(
+        request.args.get("status") or "pending", request.args.get("holder") or "hash",
+        request.args.get("search"), request.args.get("page", 1, type=int) or 1))
+
+
+@admin_bookings.post("/admin/booking-refunds/<int:refund_id>/sent")
+@admin
+def refund_sent(refund_id):
+    """{"reference": "UTR or Razorpay refund ID"} once the money has gone back."""
+    data, actor = _body()
+    admin_refunds.mark_sent(refund_id, _line(data.get("reference"), 4, 100, "Enter the refund's reference (4 to 100 characters)."), actor)
+    db.session.commit()
+    return jsonify(success=True)
+
+
+@admin_bookings.post("/admin/booking-refunds/<int:refund_id>/reopen")
+@admin
+def refund_reopen(refund_id):
+    data, actor = _body()
+    admin_refunds.reopen(refund_id, _line(data.get("reason"), 3, 200, "Say why this refund is pending again."), actor)
+    db.session.commit()
+    return jsonify(success=True)
 
 
 @admin_bookings.get(BASE)

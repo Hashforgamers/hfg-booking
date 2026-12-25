@@ -5,6 +5,7 @@ the same functions the cafe's own dashboard uses (move_slot, move_booking,
 cancel_bookings_with_refund), so slots, passes, wallets and refunds stay consistent.
 """
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 from sqlalchemy import text
 
@@ -74,7 +75,7 @@ def _rows_cte(vendor_id):
 def _transactions(vendor_id, booking_ids):
     out = {bid: [] for bid in booking_ids}
     for row in db.session.execute(text("""SELECT id,booking_id,amount,total_with_tax,settlement_status,payment_use_case,
-            mode_of_payment,booking_type,source_channel,initiated_by_staff_name,initiated_by_staff_role,user_name,created_at
+            mode_of_payment,booking_type,reference_id,source_channel,initiated_by_staff_name,initiated_by_staff_role,user_name,created_at
         FROM transactions WHERE booking_id=ANY(:ids) AND vendor_id=:v ORDER BY id"""),
             {"ids": list(booking_ids), "v": int(vendor_id)}).mappings():
         out[row["booking_id"]].append(dict(row))
@@ -91,7 +92,11 @@ def refundable(txs):
                          if t["mode_of_payment"] == "cafe_wallet" and t["settlement_status"] == "paid"), 2)
     if str(main["settlement_status"] or "").strip().lower() in UNPAID:
         return 0.0
-    return round(max(float(main["amount"] or 0), 0), 2)
+    # A payment split between cash, UPI and card (or between players) is one row per part.
+    from services.desk_payments import split_rows
+    rows = [SimpleNamespace(**t) for t in txs]
+    main = next(r for r in rows if r.id == main["id"])
+    return round(sum(max(float(r.amount or 0), 0) for r in split_rows(rows, main)), 2)
 
 
 def payment(txs):
@@ -216,6 +221,48 @@ def list_bookings(vendor_id, view="upcoming", search="", day=None, page=1, now=N
         ORDER BY {order} LIMIT {PAGE_SIZE} OFFSET :off"""), {**params, "view": view, "off": (page - 1) * PAGE_SIZE}).mappings().all()
     return {"bookings": _payload([dict(r) for r in rows], vendor_id, now), "counts": counts,
             "view": view, "page": page, "pages": pages, "total": total}
+
+
+def search_bookings(search="", day=None, state="all", page=1, now=None):
+    """Bookings of every cafe, newest first: for one day, or matching a player, phone, email, ID or code.
+
+    Each row is then read through its own cafe, so it says exactly what the cafe's list says.
+    """
+    from utils.demo_mode import not_demo_sql
+    if state not in ("all", "active", "discarded"):
+        raise AdminBookingError("Unknown booking list.", 400, "invalid")
+    now = now or now_ist()
+    search = str(search or "").strip().lstrip("#")[:80]
+    params, where = {}, [not_demo_sql("g.vendor_id")]
+    if search:
+        params.update(like="%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%", exact=search)
+        where.append("""(b.id::text=:exact
+            OR b.user_id IN (SELECT u.id FROM users u WHERE u.name ILIKE :like UNION SELECT c.parent_id FROM contact_info c
+                WHERE c.parent_type='user' AND (c.phone ILIKE :like OR c.email ILIKE :like))
+            OR b.access_code_id IN (SELECT a.id FROM access_booking_codes a WHERE upper(a.access_code)=upper(:exact)))""")
+    elif not day:
+        day = now.date()
+    if day:
+        params.update(day=day, iso=day.isoformat())
+        where.append("""(b.id IN (SELECT t.booking_id FROM transactions t WHERE t.booked_date=:day)
+            OR CAST(b.squad_details AS jsonb)->>'booked_date'=:iso)""")
+    if state != "all":
+        where.append(f"lower(COALESCE(b.status,'')) {'IN' if state == 'discarded' else 'NOT IN'} ({_in(GONE)})")
+    source = "FROM bookings b JOIN available_games g ON g.id=b.game_id JOIN vendors v ON v.id=g.vendor_id WHERE " + " AND ".join(where)
+    total = db.session.execute(text(f"SELECT count(*) {source}"), params).scalar()
+    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = min(max(1, page), pages)
+    hits = db.session.execute(text(f"""SELECT b.id,g.vendor_id,v.cafe_name {source}
+        ORDER BY {'b.id::text=:exact DESC,' if search else ''}b.id DESC LIMIT {PAGE_SIZE} OFFSET :off"""), {**params, "off": (page - 1) * PAGE_SIZE}).mappings().all()
+    by_cafe = {}
+    for hit in hits:
+        by_cafe.setdefault((hit["vendor_id"], hit["cafe_name"]), []).append(hit["id"])
+    found = {}
+    for (vendor_id, cafe_name), ids in by_cafe.items():
+        for row in _payload(get_rows(vendor_id, ids, now), vendor_id, now):
+            found[row["booking_id"]] = {**row, "vendor_id": vendor_id, "cafe_name": cafe_name}
+    return {"bookings": [found[hit["id"]] for hit in hits], "page": page, "pages": pages, "total": total,
+            "per_page": PAGE_SIZE, "date": day.isoformat() if day else None}
 
 
 def get_rows(vendor_id, booking_ids, now=None):
