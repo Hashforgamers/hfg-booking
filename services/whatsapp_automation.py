@@ -5,11 +5,11 @@ Cafes only switch messages on or off. Templates come from the Hash-managed catal
 """
 import uuid
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from db.extensions import db
-from services.whatsapp import templates, phone, configured, service_allowed
+from services.whatsapp import templates, phone, configured, service_allowed, demo_blocked
 from services.whatsapp_billing import credit
 from services import whatsapp_catalog as catalog
 
@@ -18,6 +18,8 @@ from services import whatsapp_catalog as catalog
 DEFAULTS={'confirmations':True,'reminders':True,'updates':True,'promotions':False,'booking_link':True,
           'reminder_minutes':60,'confirmation_template':'','reminder_template':'','booking_template':'','booking_url':''}
 TOKENS={'customer','cafe','booking_id','date','time','date and time','booking_url'}
+# A walk-in often starts the minute it is booked, so its confirmation may go out this long after booking.
+WALK_IN_WINDOW=timedelta(minutes=15)
 KIND_FOR={'confirmation':'confirmation','reminder':'reminder','booking':'booking_link'}
 
 
@@ -40,8 +42,7 @@ def cafe_booking_url(vendor,prefs=None,cafe_name=None):
 
 
 def enqueue(vendor,recipient,template,values,key,note,purpose="updates",expires_at=None):
-    from utils.demo_mode import side_effects_blocked
-    if side_effects_blocked(vendor):return  # public demo cafes never message anyone
+    if demo_blocked(vendor,recipient):return  # public demo cafes only message Hash's own test numbers
     mid=str(uuid.uuid5(uuid.NAMESPACE_URL,'hfg-whatsapp:'+key))
     db.session.execute(text('SELECT id FROM vendors WHERE id=:v FOR UPDATE'),{'v':vendor})
     if db.session.execute(text('SELECT 1 FROM whatsapp_outbox WHERE id=:id'),{'id':mid}).first():return
@@ -87,14 +88,18 @@ def automate_bookings():
         if not (prefs['confirmations'] or prefs['reminders']):continue
         # Persisted confirmed bookings only; pending payments never trigger confirmations.
         rows=db.session.execute(text('''SELECT DISTINCT ON (b.id) b.id,b.created_at,u.name,ci.phone,v.cafe_name,
-            t.booked_date,COALESCE(b.custom_start_time,s.start_time) AS start_time
+            t.booked_date,COALESCE(b.custom_start_time,s.start_time) AS start_time,b.status,
+            b.created_at>now()-make_interval(mins=>:window) AS just_booked
             FROM bookings b JOIN available_games a ON a.id=b.game_id JOIN vendors v ON v.id=a.vendor_id
             JOIN users u ON u.id=b.user_id JOIN contact_info ci ON ci.parent_id=u.id AND ci.parent_type='user'
             JOIN transactions t ON t.booking_id=b.id AND t.vendor_id=a.vendor_id
             LEFT JOIN slots s ON s.id=b.slot_id
-            WHERE a.vendor_id=:v AND b.status='confirmed'
+            WHERE a.vendor_id=:v AND (b.status='confirmed'
+                -- Walk-ins that start right away are already in session; kiosk continuations are not new bookings.
+                OR (b.status='checked_in' AND b.created_at>now()-make_interval(mins=>:window)
+                    AND b.squad_details->>'continuation_of_booking_id' IS NULL))
               AND t.booked_date BETWEEN (now() AT TIME ZONE 'Asia/Kolkata')::date AND (now() AT TIME ZONE 'Asia/Kolkata')::date+3
-            ORDER BY b.id,t.id DESC LIMIT 1000'''),{'v':vendor}).mappings().all()
+            ORDER BY b.id,t.id DESC LIMIT 1000'''),{'v':vendor,'window':int(WALK_IN_WINDOW.total_seconds()//60)}).mappings().all()
         for row in rows:
             try:recipient=phone(row['phone'])
             except ValueError:continue
@@ -107,14 +112,16 @@ def automate_bookings():
             tokens={'customer':first_name,'cafe':row['cafe_name'],'booking_id':str(row['id']),
                 'date':day,'time':clock,'date and time':f'{day}, {clock}',
                 'booking_url':cafe_booking_url(vendor,prefs,row['cafe_name'])}
+            starts_at=start.replace(tzinfo=ZoneInfo('Asia/Kolkata'))
             for kind in ('confirmation','reminder'):
-                if kind=='confirmation' and not (prefs['confirmations'] and row['created_at']>=policy['enabled_since'] and start>now):continue
+                if kind=='confirmation' and not (prefs['confirmations'] and row['created_at']>=policy['enabled_since'] and (start>now or row['just_booked'])):continue
+                if kind=='reminder' and row['status']!='confirmed':continue
                 if kind=='reminder' and not (prefs['reminders'] and 0<(start-now).total_seconds()<=prefs['reminder_minutes']*60):continue
                 template=template_for(kind,prefs,status_rows,legacy)
                 if not template:continue
                 values=[str(tokens.get(field.lower(),'')) for field in template['fields']]
                 if any(not v for v in values):continue
-                enqueue(vendor,recipient,template,values,f'{kind}:{vendor}:{row["id"]}',note,purpose='confirmations' if kind=='confirmation' else 'reminders',expires_at=start.replace(tzinfo=ZoneInfo('Asia/Kolkata')))
+                enqueue(vendor,recipient,template,values,f'{kind}:{vendor}:{row["id"]}',note,purpose='confirmations' if kind=='confirmation' else 'reminders',expires_at=max(starts_at,row['created_at']+WALK_IN_WINDOW) if kind=='confirmation' else starts_at)
                 db.session.commit()
 
 
