@@ -41,7 +41,8 @@ CATALOG = {
         description='Send a gamer a one-off note, like a delay, a change or a thank-you.',
         template='hash_cafe_update', language='en',
         fields=['customer', 'cafe', 'message'],
-        body='Hi {{1}}, an update from {{2}}: {{3}} Thank you!'),
+        # Meta refuses short bodies with many variables, so keep plenty of fixed words here.
+        body='Hi {{1}}, here is an update about your visit or booking at {{2}}: {{3}} Thank you for gaming with us!'),
     'promotion': dict(
         purpose='promotions', title='Offers and promotions', category='MARKETING',
         description='Share offers with gamers who agreed to hear about them.',
