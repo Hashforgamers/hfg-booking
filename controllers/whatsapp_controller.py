@@ -181,9 +181,11 @@ def register_whatsapp(app):
     @app.cli.command('whatsapp-dispatch')
     def dispatch():
         """Dispatch up to 100 queued messages. Schedule every minute."""
+        from controllers.whatsapp_operations import refresh_catalog_statuses
         from services.whatsapp_automation import automate_bookings
         db.session.execute(text("UPDATE whatsapp_outbox SET status='unknown',error='Dispatch interrupted. Inspect Meta before resending.',updated_at=now() WHERE status='sending' AND updated_at<now()-interval '5 minutes'"))
         db.session.commit()
         automate_bookings()
         for _ in range(100):
             if not process_one():break
+        refresh_catalog_statuses()
