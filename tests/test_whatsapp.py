@@ -409,3 +409,47 @@ def test_unreachable_number_is_remembered(wa,monkeypatch):
     assert balance(wa)==100
     result=wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
     assert result.status_code==409 and balance(wa)==100
+
+
+def test_dispatcher_unlocks_approved_templates(wa,monkeypatch):
+    import controllers.whatsapp_operations as operations
+    from services import whatsapp_automation,whatsapp_catalog as catalog
+    monkeypatch.setattr(whatsapp_automation,'automate_bookings',lambda:None)
+    calls=[];state={'rows':[],'down':False}
+    def get(url,**kw):
+        calls.append(url)
+        if state['down']:raise operations.requests.ConnectionError('secret-token')
+        return SimpleNamespace(ok=True,json=lambda:{'data':state['rows']})
+    def post(*args,**kw):raise AssertionError('the dispatcher must never submit templates')
+    monkeypatch.setattr(operations.requests,'get',get);monkeypatch.setattr(operations.requests,'post',post)
+    def dispatch():
+        result=wa.client.application.test_cli_runner().invoke(args=['whatsapp-dispatch'])
+        assert result.exit_code==0,result.output
+    def age(minutes):
+        wa.db.session.execute(text("UPDATE whatsapp_provider_checks SET observed_at=now()-make_interval(mins=>:m) WHERE name='template_status'"),{'m':minutes});wa.db.session.commit()
+    dispatch();assert calls==[]  # no WABA ID saved yet
+    wa.billing.save_config({'WABA_ID':'456','TEMPLATES':'[]'})
+    state['rows']=[{'name':e['template'],'language':'en','status':'PENDING'} for e in catalog.CATALOG.values()]
+    dispatch();assert len(calls)==1 and not catalog.ready('update')
+    state['rows']=[dict(r,status='APPROVED') for r in state['rows']]
+    dispatch();assert len(calls)==1  # throttled
+    age(6);state['down']=True;dispatch();dispatch()
+    assert len(calls)==2 and not catalog.ready('update')  # an outage neither crashes nor hammers Meta
+    age(6);state['down']=False;dispatch()
+    assert len(calls)==3 and catalog.ready('update')
+    age(6);dispatch();assert len(calls)==3  # all approved: slow schedule
+    age(361);state['rows'][3]=dict(state['rows'][3],status='PAUSED');dispatch()
+    assert len(calls)==4 and not catalog.ready('update')
+    names=[r['name'] for r in wa.client.get('/api/admin/whatsapp/operations',headers={'x-admin-key':'admin-test-key'}).json['webhook_checks']]
+    assert 'template_status' not in names
+
+
+def test_status_check_keeps_the_submission_error(wa,monkeypatch):
+    import controllers.whatsapp_operations as operations
+    from services import whatsapp_catalog as catalog
+    wa.billing.save_config({'WABA_ID':'456','TEMPLATES':'[]'})
+    monkeypatch.setattr(operations.requests,'get',lambda url,**kw:SimpleNamespace(ok=True,json=lambda:{'data':[]}))
+    monkeypatch.setattr(operations.requests,'post',lambda url,**kw:SimpleNamespace(ok=False,status_code=400,json=lambda:{'error':{'message':'Body is not allowed'}}))
+    wa.client.post('/api/admin/whatsapp/catalog/sync',headers={'x-admin-key':'admin-test-key'})
+    assert operations.refresh_catalog_statuses()
+    row=catalog.statuses()['update'];assert row['status']=='ERROR' and row['detail']=='Body is not allowed'

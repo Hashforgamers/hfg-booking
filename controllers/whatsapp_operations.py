@@ -51,7 +51,7 @@ def business_report():
     purchases=db.session.execute(text("SELECT count(*) AS packs,COALESCE(sum(amount_paise),0) AS revenue_paise FROM whatsapp_purchases WHERE status='paid' AND paid_at>=:start AND paid_at<:end"),dict(start=start,end=end)).mappings().one()
     statuses=db.session.execute(text('SELECT status,count(*) AS count FROM whatsapp_outbox WHERE created_at>=:start AND created_at<:end GROUP BY status'),dict(start=start,end=end)).mappings().all()
     credits=db.session.execute(text('SELECT COALESCE(sum(credits),0) AS balance,count(*) FILTER(WHERE credits>0) AS active_cafes FROM whatsapp_wallet')).mappings().one()
-    checks=db.session.execute(text('SELECT name,observed_at FROM whatsapp_provider_checks')).mappings().all()
+    checks=db.session.execute(text("SELECT name,observed_at FROM whatsapp_provider_checks WHERE name<>'template_status'")).mappings().all()
     config_date=db.session.execute(text('SELECT updated_at FROM whatsapp_config WHERE id=1')).scalar()
     cafes=db.session.execute(text('''SELECT w.vendor_id,v.cafe_name,w.credits,
         COALESCE(p.packs,0) AS packs,COALESCE(p.revenue_paise,0) AS revenue_paise
@@ -212,7 +212,7 @@ def meta_create(c,definition):
 def sync_catalog(c,create=True):
     """Reads each Hash template's Meta status and submits any that are missing."""
     from services import whatsapp_catalog as catalog
-    found=meta_templates(c);overridden=catalog.overrides();rows=[]
+    found=meta_templates(c);overridden=catalog.overrides();known=catalog.statuses();rows=[]
     for kind in catalog.KINDS:
         item=catalog.entry(kind);key=(item['template'],item['language'])
         status,detail='MISSING','Not in Meta yet.'
@@ -227,12 +227,47 @@ def sync_catalog(c,create=True):
                 status,detail='ERROR',str(error)
             except requests.RequestException:
                 status,detail='ERROR','Could not reach Meta.'
+        elif not create and (known.get(kind) or {}).get('status')=='ERROR':
+            # A read-only check keeps the reason the last submission failed.
+            status,detail='ERROR',known[kind]['detail']
         db.session.execute(text("""INSERT INTO whatsapp_template_status(kind,template,language,status,detail,checked_at)
             VALUES(:k,:t,:l,:s,:d,now()) ON CONFLICT(kind) DO UPDATE SET template=:t,language=:l,status=:s,detail=:d,checked_at=now()"""),
             dict(k=kind,t=item['template'],l=item['language'],s=status,d=str(detail or '')[:500]))
         rows.append(dict(kind=kind,template=item['template'],language=item['language'],status=status,detail=detail))
     db.session.commit()
     return rows
+
+
+def refresh_catalog_statuses():
+    """Dispatcher hook: re-reads Meta's template statuses so approved messages unlock by themselves.
+
+    Read-only at Meta; submitting templates stays a super-admin action. Runs every 5 minutes while
+    a message waits for approval, and every 6 hours once all are approved to notice a paused one.
+    Returns True when statuses were refreshed.
+    """
+    from services import whatsapp_catalog as catalog
+    c=settings()
+    if not all(c.get(k) for k in ('WABA_ID','ACCESS_TOKEN','API_VERSION')):return False
+    known=catalog.statuses()
+    def approved(kind):
+        row,item=known.get(kind) or {},catalog.entry(kind)
+        return (row.get('status'),row.get('template'),row.get('language'))==('APPROVED',item['template'],item['language'])
+    settled=all(approved(kind) for kind in catalog.KINDS)
+    # Claiming the slot first keeps parallel dispatchers, and retries while Meta is down, to one call.
+    claimed=db.session.execute(text("""INSERT INTO whatsapp_provider_checks(name) VALUES('template_status')
+        ON CONFLICT(name) DO UPDATE SET observed_at=now()
+        WHERE whatsapp_provider_checks.observed_at<=now()-make_interval(mins=>:m) RETURNING name"""),
+        dict(m=360 if settled else 5)).scalar()
+    db.session.commit()
+    if not claimed:return False
+    try:
+        sync_catalog(c,create=False)
+        return True
+    except Exception as error:
+        # Never let a Meta or database problem stop queued messages. Log the type only: details can hold the token.
+        db.session.rollback()
+        current_app.logger.warning('WhatsApp template status check failed: %s',type(error).__name__)
+        return False
 
 
 def catalog_view():
