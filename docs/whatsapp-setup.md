@@ -52,6 +52,23 @@ Approve marketing templates for promotions and utility templates for service mes
 
 Automation fields supported: `customer`, `cafe`, `booking_id`, `date`, `time`, `date and time`, `booking_url` (case-insensitive). Booking-link templates support only `cafe` and `booking_url`. Manual messages allow custom field labels.
 
+## Message catalog and events
+
+Hash owns every template in `services/whatsapp_catalog.py`. Each one opens with the cafe's own name, because the WhatsApp sender name is always Hash for Gamers. An approved body cannot change without a new Meta review, so give a rewritten message a new template name, deploy, then use **Create and sync with Meta** in super-admin.
+
+| Cafe switch | Messages | Sent when |
+| --- | --- | --- |
+| `confirmations` | desk and online confirmation | a booking is confirmed; the Hash app and booking link use the online wording |
+| `reminders` | session reminder | the cafe's lead time before the start |
+| `cancellations` | booking cancelled | a placed booking is cancelled before its start |
+| `invoices` | session bill | the visit has ended and nothing is unpaid; it is not a tax invoice |
+| `memberships` | plan confirmed, plan expiring | a membership or pass is bought, and once within 3 days of its end (10 AM to 8 PM) |
+| `credit_dues` | credit payment reminder | a monthly credit charge falls due today and money is owed (10 AM to 8 PM) |
+| `booking_link` | booking page reply | a gamer sends `BOOK <cafe id>` |
+| `updates`, `promotions` | update, offer, campaign | staff send them |
+
+`services/whatsapp_events.py` finds cancellations, bills, memberships and dues on each dispatcher run. These four switches start off. Only events from the last two hours count, so turning one on does not message past customers. Consecutive slots booked together are one visit and get one message.
+
 ## Behavior and limits
 
 - Confirmation automation processes persisted `confirmed` booking records created after confirmation automation was enabled, with future start times. It does not backfill older bookings or message pending requests. Each booking record has an idempotent event key; multi-slot bookings stored as separate records may receive separate notices.

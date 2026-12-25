@@ -1,6 +1,6 @@
 """One-click WhatsApp campaigns from the Gamers page.
 
-A campaign sends Hash's approved offer template to a group of gamers. Before anything is
+A campaign sends Hash's approved campaign template to a group of gamers. Before anything is
 charged, every number is checked: format, duplicates, STOP replies, numbers WhatsApp could
 not reach recently and gamers who already got an offer from this cafe today. Only numbers
 that pass cost a credit, and an undelivered message is still refunded.
@@ -98,7 +98,7 @@ def summary(vendor_id, ok, skipped):
 
 
 def build_message(vendor_id, body):
-    item = catalog.entry('promotion')
+    item = catalog.entry('campaign')
     note = catalog.clean_text(body.get('message'), 300)
     if len(note) < 3:
         raise ValueError('Write your offer first.')
@@ -138,8 +138,8 @@ def list_campaigns(vendor_id):
 def send_campaign(vendor_id):
     if not configured():
         return jsonify(error='WhatsApp is being set up by Hash. You will be able to send campaigns shortly.'), 503
-    if not catalog.ready('promotion'):
-        return jsonify(error='Hash is finishing approval for offer messages. Please try again shortly.'), 409
+    if not catalog.ready('campaign'):
+        return jsonify(error='Hash is finishing approval for campaign messages. Please try again shortly.'), 409
     body = request.get_json(silent=True) or {}
     from services.whatsapp_automation import preferences
     try:
@@ -185,7 +185,7 @@ def send_campaign(vendor_id):
              s=json.dumps({k: len(v) for k, v in skipped.items()}), actor=actor))
     for r in ok:
         message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f'hfg-whatsapp:campaign:{campaign_id}:{r["phone"]}'))
-        tokens = {'customer': (r['name'].split(' ')[0] if r['name'] else '') or 'there', 'cafe': cafe, 'message': note, 'booking_url': url}
+        tokens = {'customer': (r['name'].split(' ')[0] if r['name'] else '') or 'Gamer', 'cafe': cafe, 'message': note, 'booking_url': url}
         values = [tokens.get(f, '') for f in item['fields']]
         db.session.execute(text('''INSERT INTO whatsapp_contacts(vendor_id,recipient,service_consent,marketing_consent,consent_note)
             VALUES(:v,:p,true,true,:n) ON CONFLICT(vendor_id,recipient) DO UPDATE SET marketing_consent=true,consent_note=:n,updated_at=now()'''),

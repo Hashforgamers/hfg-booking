@@ -12,7 +12,8 @@ from services import whatsapp_catalog as catalog
 whatsapp = Blueprint('whatsapp', __name__)
 
 
-LABELS={'confirmations':'Booking confirmation','reminders':'Session reminder','booking_link':'Booking link','updates':'Customer update','promotions':'Offer'}
+LABELS={'confirmations':'Booking confirmation','reminders':'Session reminder','booking_link':'Booking link','updates':'Customer update','promotions':'Offer',
+        'cancellations':'Booking cancelled','invoices':'Session bill','memberships':'Membership','credit_dues':'Credit reminder'}
 
 
 @whatsapp.get('/vendor/<int:vendor_id>/whatsapp')
@@ -55,7 +56,7 @@ def catalog_message(vendor_id,body):
     note=catalog.clean_text(body.get('message'),300)
     if len(note)<3:raise ValueError('Write a short message for the customer.')
     cafe=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor_id}).scalar() or 'your cafe'
-    name=catalog.clean_text(body.get('customer_name') or '',60).split(' ')[0] or 'there'
+    name=catalog.clean_text(body.get('customer_name') or '',60).split(' ')[0] or 'Gamer'
     tokens={'customer':name,'cafe':cafe,'message':note,'booking_url':cafe_booking_url(vendor_id,None,cafe)}
     values=[tokens.get(f,'') for f in item['fields']]
     if any(not v for v in values):raise ValueError('This message type is not available right now.')
@@ -183,9 +184,11 @@ def register_whatsapp(app):
         """Dispatch up to 100 queued messages. Schedule every minute."""
         from controllers.whatsapp_operations import refresh_catalog_statuses
         from services.whatsapp_automation import automate_bookings
+        from services.whatsapp_events import automate_events
         db.session.execute(text("UPDATE whatsapp_outbox SET status='unknown',error='Dispatch interrupted. Inspect Meta before resending.',updated_at=now() WHERE status='sending' AND updated_at<now()-interval '5 minutes'"))
         db.session.commit()
         automate_bookings()
+        automate_events()
         for _ in range(100):
             if not process_one():break
         refresh_catalog_statuses()
