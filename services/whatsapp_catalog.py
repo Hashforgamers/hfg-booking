@@ -29,13 +29,14 @@ CATALOG = {
         fields=['cafe', 'customer', 'date', 'time', 'booking_id'],
         body='Booking confirmed at *{{1}}*\n\nDear {{2}},\n\nYour gaming session has been booked by our front desk.\n\n'
              'Date: {{3}}\nTime: {{4}}\nBooking ID: {{5}}\n\nWe look forward to hosting you.'),
+    # Meta filed a "Thank you for booking online" version as marketing, so keep this to plain facts.
     'app_confirmation': dict(
         purpose='confirmations', title='Booking confirmations (Hash app and booking link)', category='UTILITY',
         description='Sent as soon as an online booking is confirmed.',
-        template='hash_online_booking_confirmed', language='en',
+        template='hash_app_booking_confirmed', language='en',
         fields=['cafe', 'customer', 'date', 'time', 'booking_id'],
-        body='Booking confirmed at *{{1}}*\n\nDear {{2}},\n\nThank you for booking online. Your slot is reserved.\n\n'
-             'Date: {{3}}\nTime: {{4}}\nBooking ID: {{5}}\n\nPlease show this Booking ID at the front desk when you arrive.'),
+        body='Booking confirmed at *{{1}}*\n\nDear {{2}},\n\nYour online booking has been confirmed.\n\n'
+             'Date: {{3}}\nTime: {{4}}\nBooking ID: {{5}}\n\nPlease quote your Booking ID at the front desk on arrival.'),
     'reminder': dict(
         purpose='reminders', title='Session reminders', category='UTILITY',
         description='A reminder before the session starts, so fewer gamers miss their slot.',
