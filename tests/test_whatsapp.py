@@ -453,3 +453,15 @@ def test_status_check_keeps_the_submission_error(wa,monkeypatch):
     wa.client.post('/api/admin/whatsapp/catalog/sync',headers={'x-admin-key':'admin-test-key'})
     assert operations.refresh_catalog_statuses()
     row=catalog.statuses()['update'];assert row['status']=='ERROR' and row['detail']=='Body is not allowed'
+
+
+def test_template_bodies_have_enough_fixed_words(wa):
+    """Meta rejects templates with too many variables for their length, or a variable at either end."""
+    import re
+    from services import whatsapp_catalog as catalog
+    for kind,item in catalog.CATALOG.items():
+        body=item['body'];variables=re.findall(r'\{\{\d+\}\}',body)
+        words=re.findall(r'[A-Za-z]+',re.sub(r'\{\{\d+\}\}','',body))
+        assert len(variables)==len(item['fields']),kind
+        assert len(words)>=2*len(variables)+1,kind
+        assert not body.startswith('{{') and not body.endswith('}}'),kind
