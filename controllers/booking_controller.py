@@ -8721,7 +8721,7 @@ def get_user_details(vendor_id):
         current_app.logger.error(f"Error fetching user details: {e}")
         return jsonify({"error": str(e)}), 500
 
-@booking_blueprint.route('/vendor/<string:vendor_id>/getConsoleStatus/<int:console_id>', methods=['GET'])
+@booking_blueprint.route('/vendor/<int:vendor_id>/getConsoleStatus/<int:console_id>', methods=['GET'])
 def get_console_status(vendor_id, console_id):
     """Retrieve the availability status of a specific console for a vendor."""
     try:
@@ -8753,47 +8753,6 @@ def get_console_status(vendor_id, console_id):
     except Exception as e:
         current_app.logger.error(f"Error retrieving console status: {str(e)}")
         return jsonify({"error": "Internal Server Error"}), 500
-    
-@booking_blueprint.route('/jobs/render/create', methods=['POST'])
-def create_render_one_off_job():
-    """
-    Create a one-off job in Render dashboard
-    """
-    try:
-        api_key = os.getenv('RENDER_API_KEY' , 'rnd_bJpw79wtDkiZSy2DqD2AybGPjj5T')
-        service_id = os.getenv('SERVICE_ID', 'srv-culflkl6l47c73dntal0')
-        
-        url = f"https://api.render.com/v1/services/{service_id}/jobs"
-        headers = {
-            'Authorization': f'Bearer {api_key}',
-            'Content-Type': 'application/json'
-        }
-        
-        data = {
-        'startCommand': "PYTHONPATH=/app python -m app.jobs.release_slot"
-        }
-    
-        response = requests.post(url, headers=headers, json=data)
-        
-        if response.status_code == 201:
-            job_data = response.json()
-            return jsonify({
-                "message": "One-off job created successfully",
-                "job_id": job_data.get('id'),
-                "service_id": job_data.get('serviceId'),
-                "start_command": job_data.get('startCommand')
-            }), 201
-        else:
-            return jsonify({
-                "error": "Failed to create one-off job",
-                "details": response.text
-            }), response.status_code
-            
-    except Exception as e:
-        return jsonify({
-            "error": "Failed to create one-off job",
-            "details": str(e)
-        }), 500
 
 def now_utc():
     return datetime.now(timezone.utc)

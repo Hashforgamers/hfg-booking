@@ -145,6 +145,15 @@ def create_app():
         r"^/api/bookings$", r"^/api/bookings/confirm$", r"^/api/create_order$", r"^/api/redeem-voucher$",
     ))
     install_demo_guard(app)
+    from utils.vendor_route_guard import install_vendor_route_guard
+    install_vendor_route_guard(app, (
+        (("PUT",), r"^/api/pay-at-cafe/settings/(?P<vendor>\d+)$"),
+        (("GET",), r"^/api/pay-at-cafe/queue-(list|summary)/(?P<vendor>\d+)$"),
+        (("GET",), r"^/api/getAllBooking/vendor/(?P<vendor>\d+)/"),
+        (("GET",), r"^/api/vendor/(?P<vendor>\d+)/(bookings|booking-stats)$"),
+        (("PUT",), r"^/api/vendor/(?P<vendor>\d+)/(tax-profile|booking-field-confi?g)$"),
+        (("POST", "DELETE"), r"^/api/console-types/vendor/(?P<vendor>\d+)/overrides"),
+    ))
 
     def _is_public_cacheable_path(path: str) -> bool:
         return (
@@ -229,6 +238,9 @@ def create_app():
         cors_allowed_origins=app.config.get("CORS_ALLOWED_ORIGINS", "*"),
     )
     register_socketio_events(socketio)
+
+    from utils.observability import install_observability
+    install_observability(app, "hfg-booking", db)
 
     return app
 
