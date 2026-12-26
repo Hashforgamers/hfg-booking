@@ -145,13 +145,19 @@ def create_app():
         r"^/api/bookings$", r"^/api/bookings/confirm$", r"^/api/create_order$", r"^/api/redeem-voucher$",
     ))
     install_demo_guard(app)
-    from utils.vendor_route_guard import install_vendor_route_guard
+    from utils.vendor_route_guard import ALWAYS, install_vendor_route_guard
     install_vendor_route_guard(app, (
         (("PUT",), r"^/api/pay-at-cafe/settings/(?P<vendor>\d+)$"),
         (("GET",), r"^/api/pay-at-cafe/queue-(list|summary)/(?P<vendor>\d+)$"),
         (("GET",), r"^/api/getAllBooking/vendor/(?P<vendor>\d+)/"),
-        (("GET",), r"^/api/vendor/(?P<vendor>\d+)/(bookings|booking-stats)$"),
-        (("PUT",), r"^/api/vendor/(?P<vendor>\d+)/(tax-profile|booking-field-confi?g)$"),
+        # Every customer's name, email and phone, and the cafe's earnings.
+        (("GET",), r"^/api/vendor/(?P<vendor>\d+)/(bookings|booking-stats)$", ALWAYS),
+        (("GET", "PUT"), r"^/api/vendor/(?P<vendor>\d+)/tax-profile$", ALWAYS),
+        (("GET",), r"^/api/vendor/(?P<vendor>\d+)/time-wallet/\d+$", ALWAYS),
+        (("GET", "POST"), r"^/api/vendor/(?P<vendor>\d+)/users$"),
+        (("GET",), r"^/api/vendor/(?P<vendor>\d+)/slot-bookings$"),
+        (("GET",), r"^/api/pay-at-cafe/pending/(?P<vendor>\d+)$"),
+        (("PUT",), r"^/api/vendor/(?P<vendor>\d+)/booking-field-confi?g$"),
         (("POST", "DELETE"), r"^/api/console-types/vendor/(?P<vendor>\d+)/overrides"),
     ))
 

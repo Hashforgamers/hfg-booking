@@ -28,10 +28,15 @@ def client(monkeypatch):
     monkeypatch.delenv("VENDOR_ROUTES_ENFORCED", raising=False)
     app = Flask("guard")
     app.config["JWT_SECRET_KEY"] = SECRET
-    guard.install_vendor_route_guard(app, [(("PUT",), r"^/api/vendor/(?P<vendor>\d+)/settings$")])
+    guard.install_vendor_route_guard(app, [(("PUT",), r"^/api/vendor/(?P<vendor>\d+)/settings$"),
+                                            (("GET",), r"^/api/vendor/(?P<vendor>\d+)/customers$", guard.ALWAYS)])
 
     @app.route("/api/vendor/<int:vendor_id>/settings", methods=["GET", "PUT"])
     def settings(vendor_id):
+        return {"vendor": vendor_id}
+
+    @app.route("/api/vendor/<int:vendor_id>/customers")
+    def customers(vendor_id):
         return {"vendor": vendor_id}
 
     return app.test_client()
@@ -68,3 +73,11 @@ def test_enforcement_accepts_only_this_cafes_token(client, monkeypatch):
     assert put(_headers(sub="7", scope="cafe_gamer")) == 401
     assert put(_headers(**OWNER)) == 200
     assert client.get("/api/vendor/7/settings").status_code == 200
+
+
+def test_private_routes_are_refused_without_the_switch(client):
+    get = lambda headers=None: client.get("/api/vendor/7/customers", headers=headers).status_code
+    assert get() == 401
+    assert get(_headers(sub={"id": 8, "type": "vendor"})) == 401
+    assert get(_headers(sub={"id": 7, "type": "user"})) == 401
+    assert get(_headers(**OWNER)) == 200

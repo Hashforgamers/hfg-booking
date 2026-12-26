@@ -92,6 +92,7 @@ from services import app_checkout, app_offers, gamer_food_orders, payment_alerts
 from services.slot_capacity import booking_units
 
 from utils.realtime import build_booking_event_payload
+from utils.vendor_route_guard import token_vendor_id
 from utils.realtime import emit_booking_event
 from utils.realtime import sanitize_realtime_payload
 
@@ -7804,7 +7805,12 @@ def get_booking_details(booking_id):
             .first()
         )
         
-        if not booking:
+        # Booking ids are easy to guess and this names the customer and their phone. Same answer
+        # for a missing booking and for another cafe's.
+        cafe_id = token_vendor_id()
+        if cafe_id is None:
+            return jsonify({"success": False, "message": "Please sign in again."}), 401
+        if not booking or not booking.game or booking.game.vendor_id != cafe_id:
             return jsonify({"success": False, "message": "Booking not found"}), 404
         
         # ✅ REMOVED: Status check so modal can show existing meals even for non-confirmed bookings
