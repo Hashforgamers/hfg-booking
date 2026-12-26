@@ -222,6 +222,18 @@ def test_failed_delivery_callback_refunds_only_once(wa,monkeypatch):
     assert balance(wa)==100
 
 
+def test_failed_delivery_says_why(wa,monkeypatch):
+    fund(wa)
+    monkeypatch.setattr(wa.service.requests,'post',lambda *a,**kw:SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.fail'}]}))
+    wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
+    webhook(wa,{'statuses':[{'id':'wamid.fail','status':'failed','errors':[{'code':131042}]}]})
+    error=wa.db.session.execute(text('SELECT error FROM whatsapp_outbox')).scalar()
+    assert 'billing' in error and '131042' in error
+    from controllers.whatsapp_controller import failure_reason
+    assert failure_reason({})=='WhatsApp delivery failed.'
+    assert failure_reason({'errors':[{'code':999}]})=='WhatsApp delivery failed. (Meta code 999)'
+
+
 def test_operations_report_is_authenticated_and_uses_paid_revenue(wa):
     url='/api/admin/whatsapp/operations'
     assert wa.client.get(url).status_code==401
