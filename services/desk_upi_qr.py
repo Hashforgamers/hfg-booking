@@ -15,6 +15,7 @@ from flask import current_app
 from sqlalchemy import bindparam, text
 
 from db.extensions import db
+from services.cafe_names import cafe_name
 
 QR_LIFETIME = timedelta(minutes=15)
 LINK_LIFETIME = timedelta(minutes=20)  # Razorpay needs expire_by at least 15 minutes ahead.
@@ -202,7 +203,7 @@ def create_qr(vendor_id, booking_id, booking_types=None, waive_off_amount=0, act
         return create_qr(vendor_id, booking_id, types, waive_off_amount, actor, extra_booking_ids,
                          bill_played_time, played_until)
 
-    cafe = db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'), {'v': vendor_id}).scalar() or 'Hash cafe'
+    cafe = cafe_name(vendor_id) or 'Hash cafe'
     cid = str(uuid.uuid4())
     close_by = datetime.now(timezone.utc) + QR_LIFETIME
     # Persist before calling the provider so an uncertain response never duplicates a live QR.
@@ -337,7 +338,7 @@ def send_link(collection_id, vendor_id, phone=None):
         return _public(_get(row['id']))
     old_link = row['link_id']
     expire_by = datetime.now(timezone.utc) + LINK_LIFETIME
-    cafe = db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'), {'v': vendor_id}).scalar() or 'Hash cafe'
+    cafe = cafe_name(vendor_id) or 'Hash cafe'
     try:
         link = client.payment_link.create({
             'amount': row['amount_paise'], 'currency': 'INR', 'accept_partial': False,

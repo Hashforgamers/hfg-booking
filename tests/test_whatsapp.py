@@ -39,7 +39,7 @@ def wa(monkeypatch):
             return wrapped
         return decorate
     access=types.ModuleType('services.vendor_access');access.require_vendor_permission=permission;monkeypatch.setitem(sys.modules,access.__name__,access)
-    for name in ('services.whatsapp','services.whatsapp_billing','services.whatsapp_automation','services.whatsapp_catalog','controllers.whatsapp_controller','controllers.whatsapp_payments','controllers.whatsapp_preferences','controllers.whatsapp_operations','controllers.whatsapp_campaigns'):
+    for name in ('services.cafe_names','services.whatsapp','services.whatsapp_billing','services.whatsapp_automation','services.whatsapp_catalog','controllers.whatsapp_controller','controllers.whatsapp_payments','controllers.whatsapp_preferences','controllers.whatsapp_operations','controllers.whatsapp_campaigns'):
         monkeypatch.delitem(sys.modules,name,raising=False)
     module=importlib.import_module('controllers.whatsapp_controller');module.register_whatsapp(app)
     payments=importlib.import_module('controllers.whatsapp_payments');app.register_blueprint(payments.whatsapp_payments,url_prefix='/api')
@@ -48,7 +48,7 @@ def wa(monkeypatch):
     campaigns=importlib.import_module('controllers.whatsapp_campaigns');app.register_blueprint(campaigns.whatsapp_campaigns,url_prefix='/api')
     service=importlib.import_module('services.whatsapp');billing=importlib.import_module('services.whatsapp_billing')
     with app.app_context():
-        db.session.execute(text(f'CREATE SCHEMA {schema}'));db.session.execute(text('CREATE TABLE vendors(id integer primary key,cafe_name text); INSERT INTO vendors VALUES(1,\'Cafe One\'),(2,\'Cafe Two\')'));db.session.commit()
+        db.session.execute(text(f'CREATE SCHEMA {schema}'));db.session.execute(text('CREATE TABLE vendors(id integer primary key,cafe_name text,display_name text); INSERT INTO vendors VALUES(1,\'Cafe One\'),(2,\'Cafe Two\')'));db.session.commit()
         db.session.execute(text((ROOT/'sql/20261116_whatsapp.sql').read_text()));db.session.execute(text((ROOT/'sql/20261205_whatsapp_managed_templates.sql').read_text()));db.session.execute(text((ROOT/'sql/20261226_whatsapp_pack_size.sql').read_text()));db.session.commit()
         billing.save_config(dict(ENABLED='true',PHONE_NUMBER_ID='123',API_VERSION='v27.0',ACCESS_TOKEN='secret-token',APP_SECRET='app-secret',VERIFY_TOKEN='verify-secret',PAYMENT_WEBHOOK_SECRET='pay-secret',PACK_PRICE_PAISE='10000',TEMPLATES=json.dumps([{'name':'hfg_update','language':'en','fields':['customer']}])) )
         client=app.test_client();headers={'X-Test-Vendor':'1'}
@@ -858,3 +858,11 @@ def test_low_message_alert_is_private_and_skips_demo_cafes(wa,low,monkeypatch):
     assert wa.client.get('/api/vendor/2/whatsapp/low-messages',headers=wa.headers).status_code==403
     low.top_up(5,'purchase:a');monkeypatch.setattr('utils.demo_mode.side_effects_blocked',lambda v:True)
     assert low.alert()['level']=='low' and low.emails()==[]
+
+
+def test_messages_use_the_display_name_and_fall_back_to_the_registered_name(wa):
+    status=lambda:wa.client.get('/api/vendor/1/whatsapp',headers=wa.headers).json
+    for display,expected in ((None,'Cafe One'),('  ','Cafe One'),('Vortex Gaming Cafe','Vortex Gaming Cafe')):
+        wa.db.session.execute(text('UPDATE vendors SET display_name=:n WHERE id=1'),{'n':display});wa.db.session.commit()
+        body=status();assert body['cafe_name']==expected and body['booking_url'].endswith(f"/book/{expected.lower().replace(' ','-')}-1")
+        assert all(expected in row['preview'] for row in body['catalog'])

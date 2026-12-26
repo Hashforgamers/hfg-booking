@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from flask import current_app
 from sqlalchemy import text
 from db.extensions import db
+from services.cafe_names import CAFE_NAME
 from services import whatsapp_catalog as catalog
 from services.booking_details import PAID, payment_label
 from services.credit_workflow import amount_due
@@ -133,7 +134,7 @@ SOURCES = {'cancellations': cancellations, 'invoices': bills, 'memberships': mem
 def automate_events():
     if not configured():
         return
-    cafes = db.session.execute(text('''SELECT s.vendor_id,v.cafe_name FROM whatsapp_cafe_settings s JOIN vendors v ON v.id=s.vendor_id
+    cafes = db.session.execute(text(f'''SELECT s.vendor_id,{CAFE_NAME} FROM whatsapp_cafe_settings s JOIN vendors v ON v.id=s.vendor_id
         JOIN whatsapp_wallet w ON w.vendor_id=s.vendor_id AND w.credits>0''')).all()
     status_rows = catalog.statuses()
     now = datetime.now(IST).replace(tzinfo=None)

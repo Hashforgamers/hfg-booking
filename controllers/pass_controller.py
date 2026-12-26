@@ -436,7 +436,7 @@ def send_dashboard_pass_otp():
 
         db.session.commit()
         vendor = Vendor.query.filter_by(id=int(vendor_id)).first()
-        vendor_name = vendor.cafe_name if vendor else f"Vendor #{vendor_id}"
+        vendor_name = vendor.public_name if vendor else f"Vendor #{vendor_id}"
         send_template("gamer.pass_redeem_otp", [user.contact_info.email], {
             "gamer_name": user.name or "there",
             "cafe_name": vendor_name,

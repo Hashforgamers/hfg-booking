@@ -51,7 +51,7 @@ class RejectPayAtCafeTests(unittest.TestCase):
             current_app=app, datetime=datetime, db=SimpleNamespace(session=session),
             Booking=model(booking),
             AvailableGame=model(game),
-            Vendor=model(SimpleNamespace(cafe_name='Cafe')),
+            Vendor=model(SimpleNamespace(cafe_name='Registered Cafe', public_name='Cafe')),
             User=model(user),
             _parse_json_details=lambda d: d if isinstance(d, dict) else {},
             _resolve_pay_at_cafe_batch=lambda *a, **k: [booking],

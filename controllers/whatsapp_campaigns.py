@@ -13,6 +13,7 @@ from sqlalchemy import text
 from db.extensions import db
 from services.vendor_access import require_vendor_permission
 from services.whatsapp import configured, phone, process_one
+from services.cafe_names import cafe_name
 from services.whatsapp_billing import credit
 from services import whatsapp_catalog as catalog
 
@@ -114,7 +115,7 @@ def build_message(vendor_id, body):
     note = catalog.clean_text(body.get('message'), 300)
     if len(note) < 3:
         raise ValueError('Write your offer first.')
-    cafe = db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'), {'v': vendor_id}).scalar() or 'your cafe'
+    cafe = cafe_name(vendor_id) or 'your cafe'
     from services.whatsapp_automation import cafe_booking_url
     return item, note, cafe, cafe_booking_url(vendor_id, None, cafe)
 

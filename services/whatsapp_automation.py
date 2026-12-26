@@ -11,6 +11,7 @@ from sqlalchemy import text
 from db.extensions import db
 from services.whatsapp import templates, phone, configured, service_allowed, demo_blocked
 from services.whatsapp_billing import credit
+from services.cafe_names import CAFE_NAME, cafe_name
 from services import whatsapp_catalog as catalog
 
 # Booking updates are on by default: every cafe gets confirmations, reminders and booking-link
@@ -45,11 +46,9 @@ def ensure_settings(vendor):
         ON CONFLICT(vendor_id) DO NOTHING'''),{'v':vendor,'p':json.dumps(DEFAULTS)})
 
 
-def cafe_booking_url(vendor,prefs=None,cafe_name=None):
+def cafe_booking_url(vendor,prefs=None,cafe=None):
     prefs=prefs or preferences(vendor)
-    if cafe_name is None:
-        cafe_name=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor}).scalar()
-    return catalog.booking_url(vendor,cafe_name,prefs.get('booking_url'))
+    return catalog.booking_url(vendor,cafe_name(vendor) if cafe is None else cafe,prefs.get('booking_url'))
 
 
 def enqueue(vendor,recipient,template,values,key,note,purpose="updates",expires_at=None):
@@ -98,7 +97,7 @@ def automate_bookings():
         prefs=preferences(vendor)
         if not (prefs['confirmations'] or prefs['reminders']):continue
         # Persisted confirmed bookings only; pending payments never trigger confirmations.
-        rows=db.session.execute(text(f'''SELECT DISTINCT ON (b.id) b.id,b.created_at,u.name,ci.phone,v.cafe_name,a.game_name,
+        rows=db.session.execute(text(f'''SELECT DISTINCT ON (b.id) b.id,b.created_at,u.name,ci.phone,{CAFE_NAME} AS cafe_name,a.game_name,
             t.booked_date,COALESCE(b.custom_start_time,s.start_time) AS start_time,b.status,t.source_channel,
             b.created_at>now()-make_interval(mins=>:window) AS just_booked
             FROM bookings b JOIN available_games a ON a.id=b.game_id JOIN vendors v ON v.id=a.vendor_id
@@ -147,7 +146,7 @@ def booking_enquiry(item):
     match=re.fullmatch(r'BOOK\s*#?\s*(\d+)',str(item.get('text',{}).get('body','')).strip(),re.I)
     if not match:return
     vendor=int(match.group(1))
-    cafe=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor}).scalar()
+    cafe=cafe_name(vendor)
     if not cafe:return
     prefs=preferences(vendor)
     if not prefs['booking_link']:return

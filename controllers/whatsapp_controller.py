@@ -6,6 +6,7 @@ from flask import Blueprint, request, jsonify, g
 from sqlalchemy import text
 from db.extensions import db
 from services.vendor_access import require_vendor_permission
+from services.cafe_names import cafe_name
 from services.whatsapp_billing import credit, refund_message, pack_size
 from services.whatsapp import settings, configured, templates, phone, valid_signature, process_one
 from services import whatsapp_catalog as catalog
@@ -29,7 +30,7 @@ def whatsapp_status(vendor_id):
     stats=db.session.execute(text("""SELECT count(*) FILTER(WHERE status IN ('sent','delivered','read')) AS sent,
         count(*) FILTER(WHERE status IN ('delivered','read')) AS delivered,count(*) FILTER(WHERE status='read') AS read
         FROM whatsapp_outbox WHERE vendor_id=:v AND created_at>=date_trunc('month',now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'"""),{'v':vendor_id}).mappings().one()
-    cafe=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor_id}).scalar() or ''
+    cafe=cafe_name(vendor_id) or ''
     prefs=preferences(vendor_id);url=cafe_booking_url(vendor_id,prefs,cafe)
     status_rows=catalog.statuses();legacy=templates();live=bool(configured())
     c=settings();sender_phone=''.join(ch for ch in str(c.get('DISPLAY_PHONE') or '') if ch.isdigit())
@@ -66,7 +67,7 @@ def catalog_message(vendor_id,body):
     item=catalog.entry(kind)
     note=catalog.clean_text(body.get('message'),300)
     if len(note)<3:raise ValueError('Write a short message for the customer.')
-    cafe=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor_id}).scalar() or 'your cafe'
+    cafe=cafe_name(vendor_id) or 'your cafe'
     name=catalog.clean_text(body.get('customer_name') or '',60).split(' ')[0] or 'Gamer'
     tokens={'customer':name,'cafe':cafe,'message':note,'booking_url':cafe_booking_url(vendor_id,None,cafe),
             'booking_path':catalog.booking_path(vendor_id,cafe)}

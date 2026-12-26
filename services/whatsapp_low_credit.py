@@ -6,6 +6,7 @@ after each top-up. A cafe that never had messages is not alerted.
 from flask import current_app
 from sqlalchemy import text
 from db.extensions import db
+from services.cafe_names import CAFE_NAME
 from services.whatsapp import configured, settings
 from services.whatsapp_billing import pack_size
 
@@ -56,7 +57,7 @@ def claim_email(vendor_id, level, topped_up_at):
 
 def email_owner(vendor_id, alert):
     from services.hash_mail import send_template
-    cafe = db.session.execute(text("""SELECT v.cafe_name,(SELECT c.email FROM contact_info c WHERE c.parent_id=v.id
+    cafe = db.session.execute(text(f"""SELECT {CAFE_NAME} AS cafe_name,(SELECT c.email FROM contact_info c WHERE c.parent_id=v.id
         AND c.parent_type='vendor' AND COALESCE(c.email,'')<>'' LIMIT 1) AS email FROM vendors v WHERE v.id=:v"""),
         {'v': vendor_id}).mappings().first()
     db.session.commit()  # never hold a transaction open while the mail server answers
@@ -65,7 +66,7 @@ def email_owner(vendor_id, alert):
     base = (current_app.config.get('HASH_DASHBOARD_URL') or 'https://dashboard.hashforgamers.com').rstrip('/')
     price = f"₹{alert['pack_price_paise'] / 100:,.2f}".replace('.00', '')
     send_template('cafe.whatsapp_low' if alert['level'] == 'low' else 'cafe.whatsapp_out', [cafe['email']], {
-        'cafe_name': (cafe['cafe_name'] or 'your cafe').strip(), 'messages_left': str(alert['credits']),
+        'cafe_name': cafe['cafe_name'] or 'your cafe', 'messages_left': str(alert['credits']),
         'days_left': f"about {alert['days_left']} day{'' if alert['days_left'] == 1 else 's'}" if alert['days_left'] else '',
         'pack': f"{alert['pack_size']:,} messages for {price}", 'top_up_url': base + TOP_UP_PATH})
 

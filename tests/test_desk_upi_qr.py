@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SECRET = 'desk-webhook-secret'
 
 SCHEMA = '''
-CREATE TABLE vendors(id integer primary key, cafe_name text);
+CREATE TABLE vendors(id integer primary key, cafe_name text, display_name text);
 CREATE TABLE available_games(id integer primary key, vendor_id integer);
 CREATE TABLE bookings(id integer primary key, game_id integer, user_id integer);
 CREATE TABLE contact_info(id serial primary key, phone text, parent_id integer, parent_type text);
@@ -107,7 +107,7 @@ def env(monkeypatch):
         return decorate
     access = types.ModuleType('services.vendor_access'); access.require_vendor_permission = permission
     monkeypatch.setitem(sys.modules, 'services.vendor_access', access)
-    for name in ('services.desk_upi_qr', 'controllers.desk_upi_qr'):
+    for name in ('services.cafe_names', 'services.desk_upi_qr', 'controllers.desk_upi_qr'):
         monkeypatch.delitem(sys.modules, name, raising=False)
     service = importlib.import_module('services.desk_upi_qr')
     controller = importlib.import_module('controllers.desk_upi_qr')

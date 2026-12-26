@@ -3324,7 +3324,7 @@ def create_booking():
                         current_app._get_current_object(),
                         [{
                             "vendor_email": vendor_contact.email,
-                            "cafe_name": (vendor_obj.cafe_name if vendor_obj else available_game.game_name) or "Gaming Cafe",
+                            "cafe_name": (vendor_obj.public_name if vendor_obj else available_game.game_name) or "Gaming Cafe",
                             "booking_date": datetime.utcnow().strftime("%Y-%m-%d"),
                             "booked_for_date": book_date_obj.strftime("%Y-%m-%d"),
                             "payment_type": "Pay At Cafe",
@@ -3775,7 +3775,7 @@ def confirm_booking():
                 gamer_name      = user.name,
                 gamer_phone     = user.contact_info.phone,
                 gamer_email     = user.contact_info.email,
-                cafe_name       = vendor.cafe_name,
+                cafe_name       = vendor.public_name,
                 booking_date    = datetime.utcnow().strftime("%Y-%m-%d"),
                 booked_for_date = str(book_date),
                 booking_details = [{
@@ -4597,7 +4597,7 @@ def confirm_booking():
                     "gamer_name": user.name,
                     "gamer_phone": user.contact_info.phone,
                     "gamer_email": user.contact_info.email,
-                    "cafe_name": vendor.cafe_name,
+                    "cafe_name": vendor.public_name,
                     "booking_date": datetime.utcnow().strftime("%Y-%m-%d"),
                     "booked_for_date": str(book_date),
                     "booking_details": [{
@@ -4616,7 +4616,7 @@ def confirm_booking():
                 if not job:
                     job = {
                         "vendor_email": vendor_contact.email,
-                        "cafe_name": vendor.cafe_name if vendor else "Gaming Cafe",
+                        "cafe_name": vendor.public_name if vendor else "Gaming Cafe",
                         "booking_date": datetime.utcnow().strftime("%Y-%m-%d"),
                         "booked_for_date": str(book_date),
                         "payment_type": _payment_label(payment_mode_used),
@@ -4703,7 +4703,7 @@ def confirm_booking():
                     if not job:
                         job = {
                             "vendor_email": vendor_contact.email,
-                            "cafe_name": controller_vendor.cafe_name if controller_vendor else "Gaming Cafe",
+                            "cafe_name": controller_vendor.public_name if controller_vendor else "Gaming Cafe",
                             "booking_date": datetime.utcnow().strftime("%Y-%m-%d"),
                             "booked_for_date": str(book_date),
                             "payment_type": _payment_label(controller_payment_mode),
@@ -6794,7 +6794,7 @@ def new_booking(vendor_id, payload=None):
         )
 
         # Prepare email data; delivery is queued after the committed booking.
-        cafe_name = db.session.query(Vendor).filter_by(id=vendor_id).first().cafe_name
+        cafe_name = db.session.query(Vendor).filter_by(id=vendor_id).first().public_name
         
         email_meal_details = []
         if meal_details:
@@ -9883,7 +9883,7 @@ def accept_pay_at_cafe_booking():
                     gamer_name=user.name,
                     gamer_phone=user.contact_info.phone,
                     gamer_email=user.contact_info.email,
-                    cafe_name=vendor.cafe_name if vendor else "Gaming Cafe",
+                    cafe_name=vendor.public_name if vendor else "Gaming Cafe",
                     booking_date=datetime.utcnow().strftime("%Y-%m-%d"),
                     booked_for_date=booked_date.strftime("%Y-%m-%d"),
                     booking_details=[{
@@ -10115,7 +10115,7 @@ def reject_pay_at_cafe_booking():
                 reject_booking_mail(
                     gamer_name=primary_user.name,
                     gamer_email=primary_user.contact_info.email,
-                    cafe_name=vendor.cafe_name if vendor else "Gaming Cafe",
+                    cafe_name=vendor.public_name if vendor else "Gaming Cafe",
                     reason=rejection_reason
                 )
             except Exception as mail_err:
@@ -10503,7 +10503,7 @@ def add_meals_to_booking(booking_id):
                     meals_added_mail(
                         gamer_name=user.name,
                         gamer_email=contact_info.email,
-                        cafe_name=vendor.cafe_name if vendor else "Gaming Cafe",
+                        cafe_name=vendor.public_name if vendor else "Gaming Cafe",
                         booking_id=booking.id,
                         slot_time=slot_time,
                         added_meals=email_meal_details,
