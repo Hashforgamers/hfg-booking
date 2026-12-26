@@ -214,7 +214,7 @@ def sync_catalog(c,create=True):
     from services import whatsapp_catalog as catalog
     found=meta_templates(c);overridden=catalog.overrides();known=catalog.statuses();rows=[]
     for kind in catalog.KINDS:
-        item=catalog.entry(kind);key=(item['template'],item['language'])
+        item=catalog.target(kind);key=(item['template'],item['language'])
         status,detail='MISSING','Not in Meta yet.'
         if key in found:
             status=str(found[key].get('status') or 'UNKNOWN').upper()
@@ -230,6 +230,14 @@ def sync_catalog(c,create=True):
         elif not create and (known.get(kind) or {}).get('status')=='ERROR':
             # A read-only check keeps the reason the last submission failed.
             status,detail='ERROR',known[kind]['detail']
+        before=catalog.PREVIOUS[kind]
+        if status!='APPROVED' and not overridden.get(kind,{}).get('template') \
+                and (found.get((before['template'],before['language'])) or {}).get('status')=='APPROVED':
+            # The approved earlier design keeps sending until Meta approves the new one.
+            note=f"New design {item['template']}: {status}"+(f' ({detail})' if status in ('REJECTED','ERROR') else '')
+            last=(known.get(kind) or {}).get('detail') or ''
+            if status=='MISSING' and last.startswith('New design'):note=last
+            item,status,detail=before,'APPROVED',note
         db.session.execute(text("""INSERT INTO whatsapp_template_status(kind,template,language,status,detail,checked_at)
             VALUES(:k,:t,:l,:s,:d,now()) ON CONFLICT(kind) DO UPDATE SET template=:t,language=:l,status=:s,detail=:d,checked_at=now()"""),
             dict(k=kind,t=item['template'],l=item['language'],s=status,d=str(detail or '')[:500]))
@@ -250,7 +258,7 @@ def refresh_catalog_statuses():
     if not all(c.get(k) for k in ('WABA_ID','ACCESS_TOKEN','API_VERSION')):return False
     known=catalog.statuses()
     def approved(kind):
-        row,item=known.get(kind) or {},catalog.entry(kind)
+        row,item=known.get(kind) or {},catalog.target(kind)
         return (row.get('status'),row.get('template'),row.get('language'))==('APPROVED',item['template'],item['language'])
     settled=all(approved(kind) for kind in catalog.KINDS)
     # Claiming the slot first keeps parallel dispatchers, and retries while Meta is down, to one call.
@@ -275,10 +283,10 @@ def catalog_view():
     status_rows=catalog.statuses();overridden=catalog.overrides()
     out=[]
     for kind in catalog.KINDS:
-        item=catalog.entry(kind);row=status_rows.get(kind) or {}
+        item=catalog.entry(kind,status_rows);row=status_rows.get(kind) or {}
         out.append(dict(kind=kind,title=item['title'],purpose=item['purpose'],category=item['category'],template=item['template'],
-            language=item['language'],fields=item['fields'],body=catalog.CATALOG[kind]['body'] if not overridden.get(kind,{}).get('template') else None,
-            preview=catalog.preview(kind),overridden=kind in overridden,ready=catalog.ready(kind,status_rows),
+            language=item['language'],fields=item['fields'],body=item['body'],button=item.get('button'),
+            preview=catalog.preview(kind,status_rows=status_rows),overridden=kind in overridden,ready=catalog.ready(kind,status_rows),
             status=row.get('status') or 'NOT_CHECKED',detail=row.get('detail'),
             checked_at=row['checked_at'].isoformat() if row.get('checked_at') else None))
     return out

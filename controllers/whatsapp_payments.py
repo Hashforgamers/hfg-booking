@@ -9,7 +9,7 @@ from sqlalchemy import text
 from db.extensions import db
 from services.vendor_access import require_vendor_permission
 from services.whatsapp import settings,configured
-from services.whatsapp_billing import read_config,save_config,SECRET_FIELDS,grant_purchase
+from services.whatsapp_billing import read_config,save_config,SECRET_FIELDS,grant_purchase,pack_size
 
 whatsapp_payments=Blueprint('whatsapp_payments',__name__)
 
@@ -67,7 +67,7 @@ def create_pack_order(vendor_id):
     body=request.get_json(silent=True) or {}
     try:
         purchase_id=str(uuid.UUID(str(body.get('idempotency_key'))))
-        price=int(settings().get('PACK_PRICE_PAISE') or 0)
+        values=settings();price=int(values.get('PACK_PRICE_PAISE') or 0);size=pack_size(values)
         if not 100<=price<=10000000:raise ValueError('Pack price is not configured.')
         client,key=gateway()
     except (ValueError,TypeError):return jsonify(error='Invalid order request or payment configuration.'),400
@@ -77,16 +77,16 @@ def create_pack_order(vendor_id):
     if row:
         if row['vendor_id']!=vendor_id:return jsonify(error='Order belongs to another cafe.'),403
         if not row['order_id']:return jsonify(error='Order creation is pending or uncertain. Contact HFG support.'),409
-        return jsonify(order_id=row['order_id'],amount=row['amount_paise'],currency='INR',key_id=key,paid=row['status']=='paid')
+        return jsonify(order_id=row['order_id'],amount=row['amount_paise'],credits=row['credits'],currency='INR',key_id=key,paid=row['status']=='paid')
     recent=db.session.execute(text("SELECT count(*) FROM whatsapp_purchases WHERE vendor_id=:v AND created_at>now()-interval '1 hour'"),{'v':vendor_id}).scalar()
     if recent>=10:return jsonify(error='Too many payment attempts. Please try later.'),429
-    db.session.execute(text('INSERT INTO whatsapp_purchases(id,vendor_id,amount_paise) VALUES(:id,:v,:a)'),dict(id=purchase_id,v=vendor_id,a=price))
+    db.session.execute(text('INSERT INTO whatsapp_purchases(id,vendor_id,amount_paise,credits) VALUES(:id,:v,:a,:c)'),dict(id=purchase_id,v=vendor_id,a=price,c=size))
     db.session.commit()
     try:
         order=client.order.create({'amount':price,'currency':'INR','receipt':purchase_id,'notes':{'purpose':'whatsapp_pack','vendor_id':str(vendor_id)}})
         db.session.execute(text('UPDATE whatsapp_purchases SET order_id=:o WHERE id=:id'),dict(o=order['id'],id=purchase_id))
         db.session.commit()
-        return jsonify(order_id=order['id'],amount=price,currency='INR',key_id=key),201
+        return jsonify(order_id=order['id'],amount=price,credits=size,currency='INR',key_id=key),201
     except Exception:
         db.session.rollback()
         return jsonify(error='Could not confirm payment order creation. Contact HFG support before retrying.'),502
@@ -100,7 +100,7 @@ def verify_pack_payment(vendor_id):
         client,_=gateway()
         client.utility.verify_payment_signature({k:body[k] for k in ('razorpay_order_id','razorpay_payment_id','razorpay_signature')})
         added=grant_purchase(client,body['razorpay_order_id'],body['razorpay_payment_id'],vendor_id)
-        return jsonify(activated=True,credits_added=100 if added else 0)
+        return jsonify(activated=True,credits_added=added)
     except Exception:
         db.session.rollback()
         return jsonify(error='Payment not yet verified. Credits activate only after capture; refresh shortly or contact HFG support.'),409

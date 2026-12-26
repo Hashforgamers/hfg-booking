@@ -6335,6 +6335,12 @@ def new_booking(vendor_id, payload=None):
                 kept = booking.squad_details if isinstance(booking.squad_details, dict) else {}
                 booking.squad_details = {**{k: kept[k] for k in ("desk_pricing", "extends_booking_id") if k in kept},
                                          **normalized_squad_details}
+            if data.get("whatsappConfirmation") is False:
+                # Staff switched WhatsApp off for this booking; services.whatsapp_automation reads it.
+                quiet_details = dict(booking.squad_details or {})
+                quiet_details.setdefault("enabled", False)
+                quiet_details["whatsapp_off"] = True
+                booking.squad_details = quiet_details
             pricing = slot_pricing.get(int(booking.id)) or {}
             base_slot_price = float(pricing.get("base_slot_price") or 0.0)
             slot_discount = float(pricing.get("slot_discount") or 0.0)

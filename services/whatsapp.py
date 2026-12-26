@@ -12,7 +12,7 @@ from db.extensions import db
 def settings():
     from services.whatsapp_billing import read_config
     values = {key: os.getenv('WHATSAPP_' + key, '') for key in
-            ('ENABLED','PHONE_NUMBER_ID','ACCESS_TOKEN','APP_SECRET','VERIFY_TOKEN','API_VERSION','TEMPLATES','PACK_PRICE_PAISE','PAYMENT_WEBHOOK_SECRET','WABA_ID','CATALOG','BOOKING_CONSENT','DISPLAY_PHONE')}
+            ('ENABLED','PHONE_NUMBER_ID','ACCESS_TOKEN','APP_SECRET','VERIFY_TOKEN','API_VERSION','TEMPLATES','PACK_PRICE_PAISE','PACK_SIZE','PAYMENT_WEBHOOK_SECRET','WABA_ID','CATALOG','BOOKING_CONSENT','DISPLAY_PHONE')}
     values.update(read_config())
     return values
 
@@ -126,8 +126,8 @@ def process_one(message_id=None):
         'biz_opaque_callback_data':str(row['id']),
         'template':{'name':row['template'],'language':{'code':row['language']}}}
     if row['parameters']:
-        payload['template']['components'] = [{'type':'body','parameters':[
-            {'type':'text','text':value} for value in row['parameters']]}]
+        from services.whatsapp_catalog import components
+        payload['template']['components'] = components(row['template'], row['parameters'])
     status, provider, error = 'unknown', None, 'Delivery outcome unknown; inspect Meta before resending.'
     try:
         response = requests.post(f"https://graph.facebook.com/{c['API_VERSION']}/{c['PHONE_NUMBER_ID']}/messages",
