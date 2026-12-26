@@ -260,7 +260,7 @@ def _load_vendor_slot_rows(vendor_id, game_id, formatted_date):
     ).fetchall()
 
 
-def _slot_price_lookup(vendor_id, game_ids, dates):
+def _slot_price_lookup(vendor_id, game_ids, dates, app_offers=()):
     """price(game_id, base, day, start, end) -> the price checkout charges for that slot.
 
     Slot listings used to return the console's base price while every checkout
@@ -270,6 +270,7 @@ def _slot_price_lookup(vendor_id, game_ids, dates):
     captured amount differ from the booking total and confirmation failed.
     Same rule as services.pricing_math.effective_price; any failure falls back
     to the base price so a listing never breaks.
+    app_offers: app-only offers of the caller (services.app_offers.request_offers).
     """
     from datetime import date as _date
     from types import SimpleNamespace
@@ -291,6 +292,16 @@ def _slot_price_lookup(vendor_id, game_ids, dates):
         offers = {}
 
     def price(game_id, base, day, start, end):
+        listed, undiscounted = channel_price(game_id, base, day, start, end)
+        if not app_offers or listed is None:
+            return listed
+        from services.app_offers import app_price
+        day = _date.fromisoformat(str(day)[:10]) if not isinstance(day, _date) else day
+        value = app_price(listed, undiscounted, app_offers, *slot_window(day, start, end))
+        return int(value) if value == int(value) else float(value)
+
+    def channel_price(game_id, base, day, start, end):
+        """(price on every channel, price before any offer)"""
         try:
             from services.variant_pricing import variant_slot_price
             left, right = slot_window(_date(2000, 1, 1), start, end)
@@ -299,17 +310,18 @@ def _slot_price_lookup(vendor_id, game_ids, dates):
             variant = None
         if variant is not None:
             # Rate-card device: the desk's default rate (checkout charges the same).
-            return int(variant) if variant == int(variant) else float(variant)
+            value = int(variant) if variant == int(variant) else float(variant)
+            return value, value
         candidates = offers.get(int(game_id))
         if not candidates or base is None:
-            return base
+            return base, base
         try:
             day = _date.fromisoformat(str(day)[:10]) if not isinstance(day, _date) else day
             left, right = slot_window(day, start, end)
             value = effective_price(base, candidates, left, right)
-            return int(value) if value == int(value) else float(value)
+            return (int(value) if value == int(value) else float(value)), base
         except Exception:
-            return base
+            return base, base
     return price
 
 
@@ -508,7 +520,9 @@ def get_slots_on_game_id(vendorId, gameId, date):
             return jsonify({"error": "Invalid date format. Use YYYYMMDD."}), 400
 
         formatted_date = f"{date[:4]}-{date[4:6]}-{date[6:8]}"
-        cache_key = f"{vendorId}:{int(gameId)}:{date}"
+        from services.app_offers import request_offers
+        app_offers = request_offers(vendorId)
+        cache_key = f"{vendorId}:{int(gameId)}:{date}" + "".join(f":app{o.id}" for o in app_offers)
         now_ts = time.time()
         with _slots_single_cache_lock:
             cached = _slots_single_cache.get(cache_key)
@@ -546,7 +560,7 @@ def get_slots_on_game_id(vendorId, gameId, date):
         live_holds = load_console_holds(vendorId, [int(gameId)])
         expected_blocks = _expected_blocks_for_date(vendorId, formatted_date)
 
-        slot_price = _slot_price_lookup(vendorId, [int(gameId)], [formatted_date])
+        slot_price = _slot_price_lookup(vendorId, [int(gameId)], [formatted_date], app_offers)
         slots_by_key = {}
         for row in result:
             slot_id = int(row[0])
@@ -641,7 +655,10 @@ def get_slots_batch(vendorId):
             for date_val in formatted_dates:
                 _ensure_slots_for_date(vendorId, int(gid), date_val)
 
-        cache_key = f"vendor:{vendorId}|games:{','.join(map(str, game_ids))}|dates:{','.join(normalized_dates)}"
+        from services.app_offers import request_offers
+        app_offers = request_offers(vendorId)
+        cache_key = (f"vendor:{vendorId}|games:{','.join(map(str, game_ids))}|dates:{','.join(normalized_dates)}"
+                     + "".join(f"|app{o.id}" for o in app_offers))
         now_ts = time.time()
         with _slots_batch_cache_lock:
             cached_entry = _slots_batch_cache.get(cache_key)
@@ -707,7 +724,7 @@ def get_slots_batch(vendorId):
             slots_by_date[date] = []
 
         merged_slots_by_date = {date: {} for date in normalized_dates}
-        slot_price = _slot_price_lookup(vendorId, game_ids, formatted_dates)
+        slot_price = _slot_price_lookup(vendorId, game_ids, formatted_dates, app_offers)
         
         for row in result:
             date_obj = row[1]
