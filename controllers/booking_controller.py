@@ -8520,6 +8520,17 @@ def _collect_vendor_user_ids(vendor_id_int: int):
     return user_ids
 
 
+def _user_contacts(user_ids):
+    """Oldest contact row of each player, as {user_id: ContactInfo}, in one query."""
+    contacts = {}
+    rows = ContactInfo.query.filter(
+        ContactInfo.parent_id.in_(user_ids), ContactInfo.parent_type == "user"
+    ).order_by(ContactInfo.id)
+    for contact in rows:
+        contacts.setdefault(contact.parent_id, contact)
+    return contacts
+
+
 @booking_blueprint.route('/vendor/<string:vendor_id>/users', methods=['GET', 'POST', 'OPTIONS'])
 def get_user_details(vendor_id):
     try:
@@ -8700,9 +8711,10 @@ def get_user_details(vendor_id):
             .all()
         )
 
+        contacts = _user_contacts([user.id for user in users])
         user_list = []
         for user in users:
-            contact = ContactInfo.query.filter_by(parent_id=user.id, parent_type="user").first()
+            contact = contacts.get(user.id)
             user_list.append({
                 "id": user.id,
                 "name": user.name,
@@ -8721,7 +8733,7 @@ def get_user_details(vendor_id):
         current_app.logger.error(f"Error fetching user details: {e}")
         return jsonify({"error": str(e)}), 500
 
-@booking_blueprint.route('/vendor/<string:vendor_id>/getConsoleStatus/<int:console_id>', methods=['GET'])
+@booking_blueprint.route('/vendor/<int:vendor_id>/getConsoleStatus/<int:console_id>', methods=['GET'])
 def get_console_status(vendor_id, console_id):
     """Retrieve the availability status of a specific console for a vendor."""
     try:
@@ -8753,47 +8765,6 @@ def get_console_status(vendor_id, console_id):
     except Exception as e:
         current_app.logger.error(f"Error retrieving console status: {str(e)}")
         return jsonify({"error": "Internal Server Error"}), 500
-    
-@booking_blueprint.route('/jobs/render/create', methods=['POST'])
-def create_render_one_off_job():
-    """
-    Create a one-off job in Render dashboard
-    """
-    try:
-        api_key = os.getenv('RENDER_API_KEY' , 'rnd_bJpw79wtDkiZSy2DqD2AybGPjj5T')
-        service_id = os.getenv('SERVICE_ID', 'srv-culflkl6l47c73dntal0')
-        
-        url = f"https://api.render.com/v1/services/{service_id}/jobs"
-        headers = {
-            'Authorization': f'Bearer {api_key}',
-            'Content-Type': 'application/json'
-        }
-        
-        data = {
-        'startCommand': "PYTHONPATH=/app python -m app.jobs.release_slot"
-        }
-    
-        response = requests.post(url, headers=headers, json=data)
-        
-        if response.status_code == 201:
-            job_data = response.json()
-            return jsonify({
-                "message": "One-off job created successfully",
-                "job_id": job_data.get('id'),
-                "service_id": job_data.get('serviceId'),
-                "start_command": job_data.get('startCommand')
-            }), 201
-        else:
-            return jsonify({
-                "error": "Failed to create one-off job",
-                "details": response.text
-            }), response.status_code
-            
-    except Exception as e:
-        return jsonify({
-            "error": "Failed to create one-off job",
-            "details": str(e)
-        }), 500
 
 def now_utc():
     return datetime.now(timezone.utc)
@@ -11633,16 +11604,16 @@ def get_slot_bookings(vendor_id, records_view=False):
 
         current_app.logger.info(f"Found {len(bookings_query)} bookings")
         
+        # Players and their contact details in two queries, however many bookings there are.
+        user_ids = {booking.user_id for booking in bookings_query if booking.user_id}
+        users = {user.id: user for user in User.query.filter(User.id.in_(user_ids))}
+        contacts = _user_contacts(list(users))
+
         # Format response
         bookings_data = []
         for booking in bookings_query:
-            # Get user details
-            user = User.query.filter_by(id=booking.user_id).first()
-            # ✅ FIXED: Changed user_id to parent_id and added parent_type filter
-            contact_info = ContactInfo.query.filter_by(
-                parent_id=user.id,
-                parent_type='user'
-            ).first() if user else None
+            user = users.get(booking.user_id)
+            contact_info = contacts.get(booking.user_id) if user else None
             
             # Get meal selections
             meals = []

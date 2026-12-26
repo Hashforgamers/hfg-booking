@@ -12,6 +12,7 @@ import os
 import pytz
 from threading import Lock
 from sqlalchemy import func
+from services.vendor_access import require_vendor_permission
 from services.console_catalog_service import (
     get_merged_console_catalog,
     resolve_console_capabilities,
@@ -218,6 +219,7 @@ def get_user_bookings(user_id):
 
 # Cancel a booking
 @game_blueprint.route('/bookings/<int:booking_id>', methods=['DELETE'])
+@require_vendor_permission('booking.manage')
 def cancel_booking(booking_id):
     try:
         BookingService.cancel_booking(booking_id)
