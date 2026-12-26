@@ -166,3 +166,16 @@ def test_the_owner_creates_and_ends_an_offer(cafe):
     end = lambda vendor: cafe.client.delete(f"/api/vendor/{vendor}/app-offers/{made.json['offer']['id']}", headers=cafe.owner(vendor))
     assert end(2).status_code == 404 and end(1).status_code == 200 and end(1).status_code == 404
     assert cafe.client.get(url, headers=cafe.owner()).json["offers"] == []
+
+
+def test_the_website_can_read_only_the_running_offer(cafe):
+    live = lambda: cafe.client.get("/api/vendor/1/app-offers/live", headers=WEB).json   # no sign-in
+    now = datetime.now(cafe.bc.IST).replace(tzinfo=None)
+    assert live() == {"offer": None}
+    cafe.app_offer(starts=now + timedelta(days=5), ends=now + timedelta(days=6))
+    assert live() == {"offer": None}
+    ends = datetime.combine(cafe.day, time(12))
+    cafe.app_offer(ends=ends)
+    assert live() == {"offer": {"name": "App 30", "percent_off": 30, "ends_at": ends.isoformat(timespec="minutes")}}
+    cafe.run("UPDATE app_booking_offers SET ended_at=now()"); cafe.db.session.commit()
+    assert live() == {"offer": None}
