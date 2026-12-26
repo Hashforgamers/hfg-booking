@@ -58,7 +58,7 @@ def enqueue(vendor,recipient,template,values,key,note,purpose="updates",expires_
     db.session.execute(text('SELECT id FROM vendors WHERE id=:v FOR UPDATE'),{'v':vendor})
     if db.session.execute(text('SELECT 1 FROM whatsapp_outbox WHERE id=:id'),{'id':mid}).first():return
     if db.session.execute(text('SELECT 1 FROM whatsapp_optouts WHERE recipient=:p'),{'p':recipient}).first():return
-    if db.session.execute(text("SELECT 1 FROM whatsapp_undeliverable WHERE recipient=:p AND created_at>now()-interval '30 days'"),{'p':recipient}).first():return
+    if db.session.execute(text('SELECT 1 FROM whatsapp_undeliverable WHERE recipient=:p'),{'p':recipient}).first():return
     if not credit(vendor,-1,'send:'+mid):return
     db.session.execute(text('''INSERT INTO whatsapp_outbox(id,vendor_id,recipient,template,language,parameters,consent_note,actor,purpose,expires_at)
         VALUES(:id,:v,:p,:t,:l,CAST(:params AS jsonb),:note,'automation',:purpose,:expires_at)'''),
@@ -109,6 +109,7 @@ def automate_bookings():
                 -- Walk-ins that start right away are already in session; kiosk continuations are not new bookings.
                 OR (b.status='checked_in' AND b.created_at>now()-make_interval(mins=>:window)
                     AND b.squad_details->>'continuation_of_booking_id' IS NULL))
+              AND COALESCE(b.squad_details->>'whatsapp_off','')<>'true'
               AND {FIRST_PART}
               AND t.booked_date BETWEEN (now() AT TIME ZONE 'Asia/Kolkata')::date AND (now() AT TIME ZONE 'Asia/Kolkata')::date+3
             ORDER BY b.id,t.id DESC LIMIT 1000'''),{'v':vendor,'window':int(WALK_IN_WINDOW.total_seconds()//60)}).mappings().all()

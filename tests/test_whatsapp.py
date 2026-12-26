@@ -7,6 +7,7 @@ import types
 import importlib
 import hashlib
 import hmac
+from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
@@ -48,7 +49,7 @@ def wa(monkeypatch):
     service=importlib.import_module('services.whatsapp');billing=importlib.import_module('services.whatsapp_billing')
     with app.app_context():
         db.session.execute(text(f'CREATE SCHEMA {schema}'));db.session.execute(text('CREATE TABLE vendors(id integer primary key,cafe_name text); INSERT INTO vendors VALUES(1,\'Cafe One\'),(2,\'Cafe Two\')'));db.session.commit()
-        db.session.execute(text((ROOT/'sql/20261116_whatsapp.sql').read_text()));db.session.execute(text((ROOT/'sql/20261205_whatsapp_managed_templates.sql').read_text()));db.session.commit()
+        db.session.execute(text((ROOT/'sql/20261116_whatsapp.sql').read_text()));db.session.execute(text((ROOT/'sql/20261205_whatsapp_managed_templates.sql').read_text()));db.session.execute(text((ROOT/'sql/20261226_whatsapp_pack_size.sql').read_text()));db.session.commit()
         billing.save_config(dict(ENABLED='true',PHONE_NUMBER_ID='123',API_VERSION='v27.0',ACCESS_TOKEN='secret-token',APP_SECRET='app-secret',VERIFY_TOKEN='verify-secret',PAYMENT_WEBHOOK_SECRET='pay-secret',PACK_PRICE_PAISE='10000',TEMPLATES=json.dumps([{'name':'hfg_update','language':'en','fields':['customer']}])) )
         client=app.test_client();headers={'X-Test-Vendor':'1'}
         client.put('/api/vendor/1/whatsapp/preferences',json={'updates':True},headers=headers)
@@ -426,6 +427,12 @@ def test_unreachable_number_is_remembered(wa,monkeypatch):
     assert balance(wa)==100
     result=wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers)
     assert result.status_code==409 and balance(wa)==100
+    # One failed message is enough: the number stays skipped until the gamer writes to Hash.
+    wa.db.session.execute(text("UPDATE whatsapp_undeliverable SET created_at=now()-interval '1 year'"));wa.db.session.commit()
+    assert wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers).status_code==409
+    webhook(wa,{'messages':[{'id':'hi','from':'919876543210','text':{'body':'Hello'}}]})
+    monkeypatch.setattr(wa.service.requests,'post',lambda *a,**kw:SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.alive'}]}))
+    assert wa.client.post('/api/vendor/1/whatsapp/messages',json=message(),headers=wa.headers).status_code==202
 
 
 def test_dispatcher_unlocks_approved_templates(wa,monkeypatch):
@@ -674,3 +681,129 @@ def test_saved_names_never_break_the_bold_text(wa):
     assert [p['text'] for p in body]==['Hash Gaming Cafe','Rahul','20% off *today*']
     assert '*Booking confirmed at Vortex*' in catalog.preview('confirmation','Vortex ')
     assert catalog.components('hfg_update',['Alex '])==[dict(type='body',parameters=[dict(type='text',text='Alex')])]
+
+
+def test_admin_sets_the_price_and_size_of_a_pack(wa,monkeypatch):
+    monkeypatch.setenv('SUPER_ADMIN_API_KEY','admin');admin={'x-admin-key':'admin'}
+    status=lambda:wa.client.get('/api/vendor/1/whatsapp',headers=wa.headers).json
+    assert (status()['pack_price_paise'],status()['pack_size'])==(10000,100)
+    for bad in ('0','-5','1.5','100001','many'):
+        assert wa.client.put('/api/admin/whatsapp/config',json={'PACK_SIZE':bad},headers=admin).status_code==400
+    saved=wa.client.put('/api/admin/whatsapp/config',json={'PACK_SIZE':'250','PACK_PRICE_PAISE':'19900'},headers=admin)
+    assert saved.status_code==200 and saved.json['PACK_SIZE']=='250'
+    assert (status()['pack_price_paise'],status()['pack_size'])==(19900,250)
+    payment=dict(status='captured',order_id='order_250',currency='INR',amount=19900)
+    gateway=SimpleNamespace(order=SimpleNamespace(create=lambda _:{'id':'order_250'}),payment=SimpleNamespace(fetch=lambda _:payment),
+        utility=SimpleNamespace(verify_payment_signature=lambda _:True))
+    monkeypatch.setattr(wa.payments,'gateway',lambda:(gateway,'key'))
+    order=wa.client.post('/api/vendor/1/whatsapp/orders',json={'idempotency_key':str(uuid.uuid4())},headers=wa.headers).json
+    assert (order['amount'],order['credits'])==(19900,250)
+    # Changing the pack while a cafe is paying never changes what that cafe bought.
+    wa.client.put('/api/admin/whatsapp/config',json={'PACK_SIZE':'50'},headers=admin)
+    proof=dict(razorpay_order_id='order_250',razorpay_payment_id='pay_250',razorpay_signature='ok')
+    verify=lambda:wa.client.post('/api/vendor/1/whatsapp/payments/verify',json=proof,headers=wa.headers).json['credits_added']
+    assert verify()==250 and verify()==0
+    assert balance(wa)==250
+
+
+def test_pack_size_needs_its_migration(wa):
+    wa.db.session.execute(text('ALTER TABLE whatsapp_purchases DROP CONSTRAINT whatsapp_purchases_credits_check; ALTER TABLE whatsapp_purchases ADD CONSTRAINT whatsapp_purchases_credits_check CHECK(credits=100)'));wa.db.session.commit()
+    with pytest.raises(ValueError,match='20261226_whatsapp_pack_size'):wa.billing.save_config({'PACK_SIZE':'250'})
+    wa.billing.save_config({'PACK_SIZE':'100','PACK_PRICE_PAISE':'5000'})
+
+
+@pytest.fixture
+def plans(wa):
+    """Cafe plans as the dashboard service saves them; returns save() and run()."""
+    wa.db.session.execute(text('CREATE TABLE subscriptions(id serial primary key,vendor_id integer,status text,current_period_start timestamptz,current_period_end timestamptz,commercial_terms json)'));wa.db.session.commit()
+    module=importlib.import_module('services.whatsapp_plan_messages');module=importlib.reload(module)
+    now=datetime.now(timezone.utc)
+    def save(messages,start=-1,end=29,paid=None,anchor=None,status='active'):
+        day=lambda n:now+timedelta(days=n)
+        terms=None if messages is None else dict(whatsapp_messages=messages,cycle_start=day(start if anchor is None else anchor).isoformat())
+        if paid is not None:terms['paid_through']=day(paid).isoformat()
+        wa.db.session.execute(text("UPDATE subscriptions SET status='expired' WHERE vendor_id=1"))
+        wa.db.session.execute(text('INSERT INTO subscriptions(vendor_id,status,current_period_start,current_period_end,commercial_terms) VALUES(1,:s,:a,:b,CAST(:t AS json))'),dict(s=status,a=day(start),b=day(end),t=json.dumps(terms) if terms else None));wa.db.session.commit()
+    def run():
+        module.grant_plan_messages();module.grant_plan_messages()
+        return balance(wa)
+    return SimpleNamespace(save=save,run=run,module=module)
+
+
+def test_plan_messages_arrive_once_a_month(wa,plans):
+    plans.save(300,start=-1,end=364)
+    assert plans.run()==300
+    assert wa.db.session.execute(text('SELECT count(*) FROM whatsapp_cafe_settings WHERE vendor_id=1')).scalar()==1
+    # A month later the next set is added on top of what is left.
+    wa.db.session.execute(text("UPDATE whatsapp_credit_ledger SET created_at=created_at-interval '32 days'"));wa.db.session.commit()
+    assert plans.run()==300  # same plan month and reference: a clock change cannot add twice
+    wa.db.session.execute(text("UPDATE subscriptions SET commercial_terms=json_build_object('whatsapp_messages',300,'cycle_start',now()-interval '33 days')"));wa.db.session.commit()
+    assert plans.run()==600
+
+
+def test_upgrade_adds_only_the_difference(wa,plans):
+    plans.save(100,start=-10,end=20);assert plans.run()==100
+    plans.save(300,start=0,end=20,anchor=-10);assert plans.run()==300
+    plans.save(100,start=0,end=20,anchor=-10);assert plans.run()==300
+
+
+def test_plan_messages_need_a_paid_plan(wa,plans):
+    for args in (dict(messages=None),dict(messages=0),dict(messages=100,status='expired'),dict(messages=100,start=-40,end=-1),dict(messages=100,start=-32,end=2,paid=-1)):
+        plans.save(**args);assert plans.run()==0,args
+    # Renewed early: the saved cycle starts in the future.
+    plans.save(100,start=-20,end=40,paid=40,anchor=10);assert plans.run()==100
+
+
+def test_plan_months_follow_short_months(plans):
+    at=lambda *a:datetime(*a,tzinfo=timezone.utc)
+    assert plans.module.month_start(at(2027,1,31,9),at(2027,2,28,8))==at(2027,1,31,9)
+    assert plans.module.month_start(at(2027,1,31,9),at(2027,2,28,9))==at(2027,2,28,9)
+    assert plans.module.month_start(at(2027,1,31,9),at(2027,3,30))==at(2027,2,28,9)
+    assert plans.module.month_start(at(2026,12,5),at(2027,1,4))==at(2026,12,5)
+
+
+def test_number_labels_and_stop_start(wa,monkeypatch):
+    def hook(value):
+        value['metadata']={'phone_number_id':'123'}
+        raw=json.dumps({'entry':[{'changes':[{'value':value}]}]}).encode()
+        sig='sha256='+hmac.new(b'app-secret',raw,hashlib.sha256).hexdigest()
+        assert wa.client.post('/api/whatsapp/webhook',data=raw,headers={'X-Hub-Signature-256':sig,'Content-Type':'application/json'}).status_code==200
+    say=lambda body:hook({'messages':[{'from':'919876543210','text':{'body':body}}]})
+    phones=['98765 43210','+919876543211','12345']
+    def labels():
+        response=wa.client.post('/api/vendor/1/whatsapp/numbers',json={'phones':phones},headers=wa.headers)
+        assert response.status_code==200,response.json
+        return [response.json['numbers'][p] for p in phones]
+    assert labels()==['unknown','unknown','invalid']
+    for number,pid in (('919876543210','a'),('919876543211','b')):
+        wa.db.session.execute(text("INSERT INTO whatsapp_outbox(id,vendor_id,recipient,template,language,parameters,consent_note,actor,status,provider_id,purpose) VALUES(:id,1,:p,'t','en','[]','n','owner','sent',:pid,'promotions')"),dict(id=str(uuid.uuid4()),p=number,pid=pid))
+    wa.db.session.commit()
+    hook({'statuses':[{'id':'a','status':'delivered','recipient_id':'919876543210'},{'id':'b','status':'failed','recipient_id':'919876543211','errors':[{'code':131026}]}]})
+    assert labels()==['valid','unreachable','invalid']
+    say('dont stop');say('What is the start time?');assert labels()[0]=='valid'
+    say('STOP.');assert labels()[0]=='stopped'
+    say('Start');assert labels()[0]=='valid'
+    # Offers switched off inside WhatsApp count as stopped too.
+    wa.db.session.execute(text("UPDATE whatsapp_outbox SET status='sent',provider_id='c' WHERE provider_id='a'"));wa.db.session.commit()
+    hook({'statuses':[{'id':'c','status':'failed','recipient_id':'919876543210','errors':[{'code':131050}]}]})
+    assert labels()[0]=='stopped'
+    wa.db.session.execute(text("UPDATE whatsapp_outbox SET status='sent' WHERE provider_id='b'"));wa.db.session.commit()
+    hook({'statuses':[{'id':'b','status':'delivered','recipient_id':'919876543211'}]})
+    assert labels()[1]=='valid'
+    assert wa.client.post('/api/vendor/1/whatsapp/numbers',json={'phones':'x'},headers=wa.headers).status_code==400
+
+
+def test_staff_can_switch_whatsapp_off_for_one_booking(wa,monkeypatch):
+    from services.whatsapp_automation import automate_bookings
+    sync_all_approved(wa,monkeypatch)
+    wa.db.session.execute(text(BOOKING_TABLES));wa.db.session.commit()
+    can_confirm=lambda:wa.client.post('/api/vendor/1/whatsapp/numbers',json={'phones':[]},headers=wa.headers).json['confirmations']
+    assert can_confirm() is False  # no messages left
+    fund(wa);assert can_confirm() is True
+    for booking in (1,2):add_booking(wa,booking,'Alex',f'987654321{booking}')
+    wa.db.session.execute(text("""UPDATE whatsapp_cafe_settings SET enabled_since=now()-interval '1 day';
+        UPDATE bookings SET squad_details='{"enabled": false, "whatsapp_off": true}' WHERE id=2"""));wa.db.session.commit()
+    automate_bookings()
+    assert {r[0] for r in wa.db.session.execute(text('SELECT recipient FROM whatsapp_outbox'))}=={'919876543211'}
+    wa.client.put('/api/vendor/1/whatsapp/preferences',json={'confirmations':False},headers=wa.headers)
+    assert can_confirm() is False

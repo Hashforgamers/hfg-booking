@@ -1,3 +1,4 @@
+import re
 import uuid
 import json
 import hmac
@@ -5,7 +6,7 @@ from flask import Blueprint, request, jsonify, g
 from sqlalchemy import text
 from db.extensions import db
 from services.vendor_access import require_vendor_permission
-from services.whatsapp_billing import credit, refund_message
+from services.whatsapp_billing import credit, refund_message, pack_size
 from services.whatsapp import settings, configured, templates, phone, valid_signature, process_one
 from services import whatsapp_catalog as catalog
 
@@ -35,7 +36,7 @@ def whatsapp_status(vendor_id):
     catalog_rows=[dict(kind=k,purpose=catalog.CATALOG[k]['purpose'],title=catalog.CATALOG[k]['title'],
         description=catalog.CATALOG[k]['description'],ready=catalog.ready(k,status_rows,legacy),
         preview=catalog.preview(k,cafe or None,url,status_rows=status_rows),button=catalog.entry(k,status_rows).get('button')) for k in catalog.KINDS]
-    response = jsonify(ledger=[dict(r) for r in ledger],credits=balance,pack_price_paise=int(c.get('PACK_PRICE_PAISE') or 0),pack_size=100,
+    response = jsonify(ledger=[dict(r) for r in ledger],credits=balance,pack_price_paise=int(c.get('PACK_PRICE_PAISE') or 0),pack_size=pack_size(c),
         sender='Hash for Gamers',sender_phone=sender_phone,configured=live,templates=legacy,
         cafe_name=cafe,preferences=prefs,booking_url=url,booking_code=f'BOOK {vendor_id}',catalog=catalog_rows,stats=dict(stats),
         messages=[dict(id=str(r['id']),recipient='••••'+r['recipient'][-4:],template=r['template'],purpose=r['purpose'],
@@ -111,8 +112,8 @@ def queue_whatsapp(vendor_id):
         return jsonify(id=message_id,queued=True,status=current[0],error=current[1]),200
     if db.session.execute(text('SELECT 1 FROM whatsapp_optouts WHERE recipient=:p'),{'p':recipient}).first():
         return jsonify(error='This customer replied STOP, so we can’t message them on WhatsApp.'),409
-    if db.session.execute(text("SELECT 1 FROM whatsapp_undeliverable WHERE recipient=:p AND created_at>now()-interval '30 days'"),{'p':recipient}).first():
-        return jsonify(error='This number could not be reached on WhatsApp recently, so we did not spend a credit on it.'),409
+    if db.session.execute(text('SELECT 1 FROM whatsapp_undeliverable WHERE recipient=:p'),{'p':recipient}).first():
+        return jsonify(error='This number is not on WhatsApp, so we did not spend a credit on it.'),409
     # Serialize per-cafe limits even when multiple dashboard requests arrive together.
     db.session.execute(text('SELECT id FROM vendors WHERE id=:v FOR UPDATE'),{'v':vendor_id})
     count=db.session.execute(text("SELECT count(*) FROM whatsapp_outbox WHERE vendor_id=:v AND created_at>now()-interval '1 hour'"),{'v':vendor_id}).scalar()
@@ -130,6 +131,11 @@ def queue_whatsapp(vendor_id):
     process_one(message_id)
     current=db.session.execute(text('SELECT status,error FROM whatsapp_outbox WHERE id=:id'),{'id':message_id}).first()
     return jsonify(id=message_id,queued=True,status=current[0],error=current[1]),202
+
+
+# A reply counts only when it is the whole message, so "don't stop" or "start time?" changes nothing.
+STOP_WORDS={'stop','stop all','stop please','please stop','stop messages','stop offers','stop promotions','unsubscribe'}
+START_WORDS={'start','unstop','subscribe'}
 
 
 # Meta reports why a message failed only in the delivery callback, as a numeric code.
@@ -179,21 +185,30 @@ def whatsapp_webhook():
                     dict(state=state,pid=item.get('id'),callback=item.get('biz_opaque_callback_data',''),
                          reason=failure_reason(item) if state=='failed' else None))
                 if state=='failed' and any(str(e.get('code')) in ('131026','131021','131051') for e in item.get('errors',[]) if isinstance(e,dict)):
-                    # Not a WhatsApp number (or cannot receive): skip it for 30 days instead of spending credits.
+                    # Not a WhatsApp number (or cannot receive): skip it until a gamer proves it works, see below.
                     try:dead=phone(item.get('recipient_id'))
                     except ValueError:dead=None
                     if dead:db.session.execute(text('''INSERT INTO whatsapp_undeliverable(recipient,reason) VALUES(:p,:r)
                         ON CONFLICT(recipient) DO UPDATE SET reason=:r,created_at=now()'''),{'p':dead,'r':'Not reachable on WhatsApp'})
+                if state in ('delivered','read'):
+                    # Proof that the number works, for example after the gamer installed WhatsApp.
+                    try:db.session.execute(text('DELETE FROM whatsapp_undeliverable WHERE recipient=:p'),{'p':phone(item.get('recipient_id'))})
+                    except ValueError:pass
                 if state=='failed':
                     failed=db.session.execute(text("SELECT id FROM whatsapp_outbox WHERE provider_id=:p AND status='failed'"),{'p':item.get('id')}).first()
                     if failed:refund_message(failed[0])
             for item in value.get('messages',[]):
+                # Whoever writes to Hash is on WhatsApp, even if an earlier message could not be delivered.
+                try:db.session.execute(text('DELETE FROM whatsapp_undeliverable WHERE recipient=:p'),{'p':phone(item.get('from'))})
+                except ValueError:pass
                 from services.whatsapp_automation import booking_enquiry
                 booking_enquiry(item)
-                if str(item.get('text',{}).get('body','')).strip().lower() in ('stop','unsubscribe','stop all'):
+                word=' '.join(re.sub(r'[^a-z ]','',str(item.get('text',{}).get('body','')).lower()).split())
+                if word in STOP_WORDS or word in START_WORDS:
                     try:recipient=phone(item.get('from'))
                     except ValueError:continue
-                    db.session.execute(text('INSERT INTO whatsapp_optouts(recipient) VALUES(:p) ON CONFLICT DO NOTHING'),{'p':recipient})
+                    if word in STOP_WORDS:db.session.execute(text('INSERT INTO whatsapp_optouts(recipient) VALUES(:p) ON CONFLICT DO NOTHING'),{'p':recipient})
+                    else:db.session.execute(text('DELETE FROM whatsapp_optouts WHERE recipient=:p'),{'p':recipient})
     db.session.commit()
     return '',200
 
@@ -206,8 +221,11 @@ def register_whatsapp(app):
         from controllers.whatsapp_operations import refresh_catalog_statuses
         from services.whatsapp_automation import automate_bookings
         from services.whatsapp_events import automate_events
+        from services.whatsapp_plan_messages import grant_plan_messages
         db.session.execute(text("UPDATE whatsapp_outbox SET status='unknown',error='Dispatch interrupted. Inspect Meta before resending.',updated_at=now() WHERE status='sending' AND updated_at<now()-interval '5 minutes'"))
         db.session.commit()
+        # Before the automations, so a plan's new messages can be used straight away.
+        grant_plan_messages()
         automate_bookings()
         automate_events()
         for _ in range(100):

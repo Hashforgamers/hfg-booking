@@ -458,3 +458,11 @@ def test_two_bookings_paid_together_keep_each_players_total(env, monkeypatch):
     pp.spread([row(1, "cash", 100), row(2, "cash", 50), row(2, "upi", 50)],
               pp.parse(shares((1, "A", "cash", 75), (2, "B", "cash", 75), (3, "C", "upi", 50))), {"cash": 15000, "upi": 5000})
     assert saved == {1: [(1, "cash", 7500), (2, "cash", 2500)], 2: [(2, "cash", 5000), (3, "upi", 5000)]}
+
+
+@pytest.mark.parametrize("players", [1, 2])
+@pytest.mark.parametrize("choice", [False, True, None])
+def test_whatsapp_can_be_switched_off_for_one_booking(env, players, choice):
+    extra = {} if choice is None else {"whatsappConfirmation": choice}
+    details = env.details(env.start(players=players, **extra)) or {}
+    assert details.get("whatsapp_off") is (True if choice is False else None)

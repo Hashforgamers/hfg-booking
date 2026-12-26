@@ -2,7 +2,7 @@
 
 A campaign sends Hash's approved campaign template to a group of gamers. Before anything is
 charged, every number is checked: format, duplicates, STOP replies, numbers WhatsApp could
-not reach recently and gamers who already got an offer from this cafe today. Only numbers
+not reach before and gamers who already got an offer from this cafe today. Only numbers
 that pass cost a credit, and an undelivered message is still refunded.
 """
 import re
@@ -20,11 +20,12 @@ whatsapp_campaigns = Blueprint('whatsapp_campaigns', __name__)
 
 MAX_RECIPIENTS = 1000
 INLINE_DISPATCH = 25
+MAX_STATUS_NUMBERS = 5000
 SKIP_REASONS = {
     'invalid': 'Not a valid mobile number',
     'duplicate': 'Listed more than once',
-    'opted_out': 'Replied STOP to WhatsApp messages',
-    'undeliverable': 'Not reachable on WhatsApp recently',
+    'opted_out': 'Stopped WhatsApp messages',
+    'undeliverable': 'Not on WhatsApp',
     'recent': 'Already got an offer from you in the last 24 hours',
 }
 
@@ -47,6 +48,19 @@ def mobile(value):
     if len(set(local)) <= 2 or local in ('1234567890', '0123456789'):
         raise ValueError('This looks like a placeholder number.')
     return number
+
+
+def stopped(numbers):
+    """Replied STOP, or switched off offers inside WhatsApp (Meta code 131050)."""
+    return {r[0] for r in db.session.execute(text("""SELECT recipient FROM whatsapp_optouts WHERE recipient = ANY(:numbers)
+        UNION SELECT recipient FROM whatsapp_outbox o WHERE recipient = ANY(:numbers) AND status='failed' AND error LIKE '%(Meta code 131050)'
+            AND NOT EXISTS (SELECT 1 FROM whatsapp_outbox later WHERE later.recipient=o.recipient AND later.purpose='promotions'
+                AND later.status IN ('delivered','read') AND later.created_at>o.created_at)"""), {'numbers': numbers})}
+
+
+def unreachable(numbers):
+    return {r[0] for r in db.session.execute(text(
+        'SELECT recipient FROM whatsapp_undeliverable WHERE recipient = ANY(:numbers)'), {'numbers': numbers})}
 
 
 def check_audience(vendor_id, recipients):
@@ -74,9 +88,7 @@ def check_audience(vendor_id, recipients):
     if ok:
         numbers = [r['phone'] for r in ok]
         params = {'v': vendor_id, 'numbers': numbers}
-        opted = {r[0] for r in db.session.execute(text('SELECT recipient FROM whatsapp_optouts WHERE recipient = ANY(:numbers)'), params)}
-        dead = {r[0] for r in db.session.execute(text(
-            "SELECT recipient FROM whatsapp_undeliverable WHERE recipient = ANY(:numbers) AND created_at > now() - interval '30 days'"), params)}
+        opted, dead = stopped(numbers), unreachable(numbers)
         recent = {r[0] for r in db.session.execute(text(
             """SELECT DISTINCT recipient FROM whatsapp_outbox WHERE vendor_id=:v AND purpose='promotions'
                AND recipient = ANY(:numbers) AND created_at > now() - interval '24 hours' AND status NOT IN ('failed','suppressed')"""), params)}
@@ -117,6 +129,32 @@ def check_campaign(vendor_id):
     except ValueError as error:
         return jsonify(error=str(error)), 400
     return jsonify(summary(vendor_id, ok, skipped))
+
+
+@whatsapp_campaigns.post('/vendor/<int:vendor_id>/whatsapp/numbers')
+@require_vendor_permission('booking.manage', 'account.manage')
+def number_status(vendor_id):
+    """What Hash knows about each number, from messages already sent. Meta offers no lookup without sending."""
+    phones = (request.get_json(silent=True) or {}).get('phones')
+    if not isinstance(phones, list) or len(phones) > MAX_STATUS_NUMBERS or any(not isinstance(p, str) for p in phones):
+        return jsonify(error=f'Send up to {MAX_STATUS_NUMBERS} phone numbers.'), 400
+    result, known = {}, {}
+    for raw in phones:
+        try:
+            known[raw] = mobile(raw)
+        except ValueError:
+            result[raw] = 'invalid'
+    numbers = list(set(known.values()))
+    opted, dead = stopped(numbers), unreachable(numbers)
+    reached = {r[0] for r in db.session.execute(text(
+        "SELECT DISTINCT recipient FROM whatsapp_outbox WHERE recipient = ANY(:numbers) AND status IN ('delivered','read')"), {'numbers': numbers})}
+    for raw, number in known.items():
+        result[raw] = 'stopped' if number in opted else 'unreachable' if number in dead else 'valid' if number in reached else 'unknown'
+    from services.whatsapp_automation import preferences
+    balance = db.session.execute(text('SELECT credits FROM whatsapp_wallet WHERE vendor_id=:v'), {'v': vendor_id}).scalar() or 0
+    # Whether a booking made now would get a confirmation, so the desk form only offers a switch that works.
+    confirmations = bool(configured() and balance > 0 and preferences(vendor_id)['confirmations'] and catalog.ready('confirmation'))
+    return jsonify(numbers=result, confirmations=confirmations)
 
 
 @whatsapp_campaigns.get('/vendor/<int:vendor_id>/whatsapp/campaigns')
