@@ -1,11 +1,12 @@
-"""GET /api/vendor/<vendor_id>/bookings/<booking_id>/details (dashboard, additive)."""
-from flask import Blueprint, jsonify
+"""GET /api/vendor/<vendor_id>/bookings/<booking_id>/details and .../bookings/find?q= (dashboard, additive)."""
+from flask import Blueprint, jsonify, request
 
 from db.extensions import db
 from models.booking import Booking
 from models.transaction import Transaction
 from services.booking_details import details_payload
 from services import player_payments
+from services.find_bookings import find_bookings
 from services.session_players import session_players
 from services.vendor_access import require_vendor_permission
 
@@ -44,5 +45,16 @@ def booking_details(vendor_id, booking_id):
     payload["player_payments"] = player_payments.view({booking.id: booking.squad_details}, players)
     db.session.rollback()  # read-only
     response = jsonify(success=True, booking=payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@booking_details_blueprint.route("/vendor/<int:vendor_id>/bookings/find", methods=["GET"])
+@require_vendor_permission("booking.manage")
+def find_vendor_bookings(vendor_id):
+    """Front Desk > Find booking: by booking ID, player name or phone."""
+    result = find_bookings(vendor_id, request.args.get("q"))
+    db.session.rollback()  # read-only
+    response = jsonify(success=True, **result)
     response.headers["Cache-Control"] = "no-store"
     return response

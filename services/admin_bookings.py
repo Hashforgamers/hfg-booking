@@ -41,8 +41,8 @@ def _in(values):
     return ",".join(f"'{v}'" for v in values)
 
 
-def _rows_cte(vendor_id):
-    """One row per booking of the cafe, with the window the cafe's dashboard shows."""
+def _rows_cte(vendor_id, only=False):
+    """One row per booking of the cafe, with the window the cafe's dashboard shows. only=True reads just the ids in :only."""
     vendor_id = int(vendor_id)
     has_dashboard = db.session.execute(text("SELECT to_regclass(:t) IS NOT NULL"), {"t": f"vendor_{vendor_id}_dashboard"}).scalar()
     desk = (f"LEFT JOIN LATERAL (SELECT date,start_time,end_time,console_id,book_status FROM VENDOR_{vendor_id}_DASHBOARD "
@@ -58,7 +58,7 @@ def _rows_cte(vendor_id):
             COALESCE(d.start_time,s.start_time,b.custom_start_time) AS start_time,
             COALESCE(d.end_time,s.end_time,b.custom_end_time) AS end_time
         FROM bookings b JOIN available_games g ON g.id=b.game_id AND g.vendor_id=:vendor
-        LEFT JOIN slots s ON s.id=b.slot_id {desk}
+        LEFT JOIN slots s ON s.id=b.slot_id {desk}{" WHERE b.id=ANY(:only)" if only else ""}
       ), timed AS (
         SELECT base.*,day+start_time AS starts,
             day+end_time+CASE WHEN end_time<=start_time THEN interval '1 day' ELSE interval '0' END AS ends FROM base
