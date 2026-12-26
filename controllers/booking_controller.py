@@ -671,7 +671,7 @@ def get_effective_price_for_schedule(vendor_id: int, available_game, booking_dat
     """
     Returns offered price for the selected booking date/slot window if an active pricing
     offer exists for that schedule. Falls back to the game base price.
-    offers_in_app: app-only offers, passed only when pricing a Hash app booking.
+    offers_in_app: app offers, passed only when pricing a booking made in the Hash app or on the website.
     """
     if not available_game:
         return 0.0
@@ -2048,13 +2048,14 @@ def booking_pricing_preview():
             extra_controller_fare = float(computed_controller_fare or 0.0)
 
         slot_breakdown = []
+        offers_in_app = app_offers.request_offers(vendor_id)
         total_base_before_discount = 0.0
         total_discount = 0.0
 
         for entry in slot_entries:
             slot_obj = entry["slot_obj"]
             slot_id = entry.get("slot_id")
-            effective_price = get_effective_price_for_schedule(vendor_id, available_game, book_date, slot_obj)
+            effective_price = get_effective_price_for_schedule(vendor_id, available_game, book_date, slot_obj, offers_in_app)
             slot_base_price = float(effective_price or 0.0) * (squad_player_count if uses_multi_slot_units else 1)
             slot_discount = (
                 (slot_base_price * squad_discount_percent / 100.0)
@@ -2197,7 +2198,7 @@ def booking_pricing_estimate():
             "booking-pricing-estimate"
             f"|vendor:{vendor_id}"
             f"|game:{game_id or 0}"
-            f"|app:{app_offers.from_hash_app()}"
+            f"|app:{app_offers.booked_with_hash()}"
             f"|qs:{request.query_string.decode('utf-8')}"
             f"|body:{json.dumps(payload, sort_keys=True, separators=(',', ':'))}"
         )
@@ -3133,8 +3134,8 @@ def create_booking():
         # Trying again (a lost reply, or back and pay once more) replaces this
         # gamer's own unpaid hold instead of taking a second console.
         app_checkout.release_replaced_holds(user_id, vendor_id, game_id, slot_ids, book_date_obj)
-        # The price the app showed is kept until the booking is paid or accepted.
-        held_in_app = {app_offers.HELD_AT: app_offers.hold_stamp()} if app_offers.from_hash_app() else {}
+        # The price the gamer was shown is kept until the booking is paid or accepted.
+        held_in_app = {app_offers.HELD_AT: app_offers.hold_stamp()} if app_offers.booked_with_hash() else {}
         offers_in_app = app_offers.booking_offers(vendor_id, held_in_app)
 
         booking_mappings = []

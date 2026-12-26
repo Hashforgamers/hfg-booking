@@ -1,4 +1,4 @@
-"""API for app-only offers (services.app_offers): managed in the dashboard, announced on the website."""
+"""API for app offers (services.app_offers): managed in the dashboard, shown on the website."""
 from flask import Blueprint, jsonify, request
 
 from db.extensions import db
@@ -28,9 +28,13 @@ def list_app_offers(vendor_id):
 
 @app_offers.get("/vendor/<int:vendor_id>/app-offers/live")
 def live_app_offer(vendor_id):
-    """Public: the offer running now, so the website can tell gamers about it. Saved offers never overlap."""
+    """Public: the offer running now and what each device costs with it. Saved offers never overlap."""
     offer = next((o for o in offers.current(vendor_id) if o["status"] == "running"), None)
-    return jsonify(offer=offer and {key: offer[key] for key in ("name", "percent_off", "ends_at")})
+    if offer is None:
+        return jsonify(offer=None)
+    prices = [{"game_id": d["game_id"], "price": d["price"], "offer_price": float(offers.discounted(d["price"], offer["percent_off"]))}
+              for d in offers.device_prices(vendor_id)]
+    return jsonify(offer={**{key: offer[key] for key in ("name", "percent_off", "ends_at")}, "prices": prices})
 
 
 @app_offers.post("/vendor/<int:vendor_id>/app-offers")

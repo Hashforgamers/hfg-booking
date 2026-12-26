@@ -1,4 +1,4 @@
-"""App-only offers: the Hash app pays less, every other channel pays the normal price (DESK_TEST_URI)."""
+"""App offers: the Hash app and website pay less, desk and kiosk pay the normal price (DESK_TEST_URI)."""
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -47,10 +47,11 @@ def rate_card(cafe, amount=120):
     cafe.db.session.commit()
 
 
-def test_only_the_app_sees_the_lower_price(cafe):
+def test_only_the_app_and_the_website_see_the_lower_price(cafe):
     cafe.app_offer()
-    assert cafe.prices()[111] == 70 and cafe.prices(game=PC)[511] == 35
-    for other in (DESK, {"X-Client-Source": "kiosk"}, WEB, {"Origin": "https://example.test"}):
+    for hash_channel in (None, WEB):
+        assert cafe.prices(hash_channel)[111] == 70 and cafe.prices(hash_channel, game=PC)[511] == 35
+    for other in (DESK, {"X-Client-Source": "kiosk"}, {**DESK, "X-HFG-Channel": "web"}, {"Origin": "https://example.test"}):
         assert set(cafe.prices(other).values()) == {100}
 
 
@@ -112,15 +113,34 @@ def test_a_solo_payment_cannot_take_the_offer_outside_its_time(cafe):
     assert cafe.confirm(cafe.ids(cafe.hold([112])), payment_id=cafe.paid(7000)).status_code == 400
 
 
-def test_the_website_pays_full_price(cafe):
+@pytest.mark.parametrize("squad", [{}, {"squad_details": {"enabled": True, "player_count": 3, "members": []}}])
+def test_the_website_pays_what_it_quotes(cafe, squad):
     cafe.app_offer()
+    day = cafe.day.isoformat()
+    send = lambda path, body, who=WEB: cafe.client.post(path, json={**body, **squad}, headers={**cafe.headers(), **who})
+    ask = {"vendor_id": 1, "game_id": PC, "book_date": day, "slot_id": [511, 512]}
+    quote = lambda who: send("/api/bookings/pricing-preview", ask, who).json["pricing_engine"]
+    assert quote(WEB)["slot_base_total"] == (35 + 50) * (3 if squad else 1)     # the offer ends between the two slots
+    assert quote(DESK)["slot_base_total"] == 100 * (3 if squad else 1)
+    b = cafe.ids(send("/api/bookings", {"slot_id": [511, 512], "game_id": PC, "book_date": day, "is_pay_at_cafe": False}))
+    total = quote(WEB)["final_amount"]
+    confirm = lambda pid: send("/api/bookings/confirm", {"booking_id": b, "book_date": day, "payment_mode": "payment_gateway", "payment_id": pid})
+    assert confirm(cafe.paid(round(total * 100) - 500, "low")).status_code == 400
+    r = confirm(cafe.paid(round(total * 100), "exact"))
+    assert r.status_code == 200 and r.json["amount_paid"] == total, r.json
+
+
+def test_website_wallet_and_pay_at_cafe_get_the_offer(cafe):
+    cafe.app_offer()
+    day = cafe.day.isoformat()
     send = lambda path, body: cafe.client.post(path, json=body, headers={**cafe.headers(), **WEB})
-    held = send("/api/bookings", {"slot_id": [110], "game_id": PS5, "book_date": cafe.day.isoformat(), "is_pay_at_cafe": False})
-    b = cafe.ids(held)
-    confirm = lambda pid: send("/api/bookings/confirm", {"booking_id": b, "book_date": cafe.day.isoformat(),
-                                                         "payment_mode": "payment_gateway", "payment_id": pid})
-    assert confirm(cafe.paid(7000, "low")).status_code == 400
-    assert confirm(cafe.paid(10000, "full")).status_code == 200
+    hold = lambda slot, at_cafe: cafe.ids(send("/api/bookings", {
+        "slot_id": [slot], "game_id": PS5, "book_date": day, "is_pay_at_cafe": at_cafe}))
+    paid = send("/api/bookings/confirm", {"booking_id": hold(110, False), "book_date": day, "payment_mode": "wallet", "payment_id": "WALLET_1"})
+    assert paid.status_code == 200 and cafe.wallet() == 930, paid.json
+    b = hold(111, True)
+    r = cafe.client.post("/api/pay-at-cafe/accept", json={"booking_id": b[0], "vendor_id": 1}, headers=cafe.owner())
+    assert r.status_code == 200 and cafe.one("SELECT amount FROM transactions WHERE booking_id=:b", b=b[0]) == 70
 
 
 def test_ending_the_offer_does_not_break_a_checkout_in_progress(cafe):
@@ -176,6 +196,7 @@ def test_the_website_can_read_only_the_running_offer(cafe):
     assert live() == {"offer": None}
     ends = datetime.combine(cafe.day, time(12))
     cafe.app_offer(ends=ends)
-    assert live() == {"offer": {"name": "App 30", "percent_off": 30, "ends_at": ends.isoformat(timespec="minutes")}}
+    assert live() == {"offer": {"name": "App 30", "percent_off": 30, "ends_at": ends.isoformat(timespec="minutes"), "prices": [
+        {"game_id": PS5, "price": 100, "offer_price": 70}, {"game_id": PC, "price": 50, "offer_price": 35}]}}
     cafe.run("UPDATE app_booking_offers SET ended_at=now()"); cafe.db.session.commit()
     assert live() == {"offer": None}

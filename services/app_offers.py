@@ -1,11 +1,11 @@
-"""App-only offers: a percentage off gaming slots booked in the Hash mobile app.
+"""App offers: a percentage off gaming slots booked with Hash, in the mobile app or on hashforgamers.com.
 
-Console pricing offers lower the price on every channel. These lower it only for
-the app, on every device of the cafe, rate-card devices included. A slot gets the
+Console pricing offers lower the price on every channel. These never change desk,
+walk-in or kiosk prices, and cover every device of the cafe, rate-card devices included. A slot gets the
 offer when all of it is played inside the offer's window (India time), the same
 rule as services.pricing_math.effective_price.
 
-A booking keeps the offers that were live when the app held it, so ending an offer
+A booking keeps the offers that were live when it was held, so ending an offer
 never changes the price of a checkout that is already being paid.
 """
 from datetime import datetime, timedelta, timezone
@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 from db.extensions import db
 
-HELD_AT = "app_held_at"   # key in bookings.squad_details: when the app held the slot (UTC)
+HELD_AT = "app_held_at"   # key in bookings.squad_details: when the app or website held the slot (UTC)
 IST = timezone(timedelta(hours=5, minutes=30))
 _table_ready = False
 
@@ -26,16 +26,18 @@ class AppOfferError(ValueError):
     pass
 
 
-def from_hash_app():
-    """True for the mobile app.
+def booked_with_hash():
+    """True for the mobile app and for hashforgamers.com.
 
-    The dashboard and kiosk name themselves in X-Client-Source, the website sends
-    X-HFG-Channel, and browsers send Origin. The app sends none of these.
+    The website's server sends X-HFG-Channel: web. The dashboard and kiosk name
+    themselves in X-Client-Source and other browsers send Origin; the app sends none of these.
     """
     if not has_request_context():
         return False
-    source = (request.headers.get("X-Client-Source") or "").strip().lower()
-    return source in ("", "app") and not request.headers.get("X-HFG-Channel") and not request.headers.get("Origin")
+    if (request.headers.get("X-Client-Source") or "").strip().lower() not in ("", "app"):
+        return False
+    channel = (request.headers.get("X-HFG-Channel") or "").strip().lower()
+    return channel == "web" if channel else not request.headers.get("Origin")
 
 
 def _ready():
@@ -59,8 +61,8 @@ def live_offers(vendor_id, at=None):
 
 
 def request_offers(vendor_id):
-    """Offers for the caller: none unless it is the app."""
-    return live_offers(vendor_id) if from_hash_app() else []
+    """Offers for the caller: none unless it is the app or the website."""
+    return live_offers(vendor_id) if booked_with_hash() else []
 
 
 def hold_stamp():
@@ -68,7 +70,7 @@ def hold_stamp():
 
 
 def booking_offers(vendor_id, details):
-    """Offers a booking keeps: those live when the app held it, none for other channels."""
+    """Offers a booking keeps: those live when it was held, none for other channels."""
     stamp = details.get(HELD_AT) if isinstance(details, dict) else None
     if not stamp:
         return []
@@ -182,7 +184,7 @@ def end(vendor_id, offer_id):
 
 
 def device_prices(vendor_id):
-    """What the app charges per slot on each device before any app offer."""
+    """What a gamer pays per slot on each device before any app offer."""
     from services.variant_pricing import variant_slot_price
     rows = db.session.execute(text("""
         SELECT g.id, g.game_name, g.single_slot_price,
