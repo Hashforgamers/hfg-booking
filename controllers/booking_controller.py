@@ -88,7 +88,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from services.security import auth_required_self
 from services.vendor_access import require_vendor_permission, internal_booking_headers
-from services import app_checkout, gamer_food_orders, payment_alerts
+from services import app_checkout, app_offers, gamer_food_orders, payment_alerts
 from services.slot_capacity import booking_units
 
 from utils.realtime import build_booking_event_payload
@@ -556,7 +556,7 @@ def _save_vendor_booking_field_config(vendor_id: int, config: dict):
 
 
 def _compute_pay_at_cafe_pricing(vendor_id: int, available_game, squad_details: dict, booking_date=None, slot_obj=None,
-                                 include_controller: bool = True):
+                                 include_controller: bool = True, offers_in_app=()):
     """
     Resolve pay-at-cafe pricing with squad support.
     include_controller: extra controllers are hired once for a squad visit, so
@@ -568,7 +568,7 @@ def _compute_pay_at_cafe_pricing(vendor_id: int, available_game, squad_details: 
     base_price = None
     if booking_date is not None:
         try:
-            base_price = float(get_effective_price_for_schedule(vendor_id, available_game, booking_date, slot_obj) or 0.0)
+            base_price = float(get_effective_price_for_schedule(vendor_id, available_game, booking_date, slot_obj, offers_in_app) or 0.0)
         except Exception as pricing_err:
             current_app.logger.warning(
                 "Pay-at-cafe schedule pricing failed vendor_id=%s game_id=%s date=%s err=%s",
@@ -667,10 +667,11 @@ def _compute_pay_at_cafe_pricing(vendor_id: int, available_game, squad_details: 
     }
 
 
-def get_effective_price_for_schedule(vendor_id: int, available_game, booking_date, slot_obj=None) -> float:
+def get_effective_price_for_schedule(vendor_id: int, available_game, booking_date, slot_obj=None, offers_in_app=()) -> float:
     """
     Returns offered price for the selected booking date/slot window if an active pricing
     offer exists for that schedule. Falls back to the game base price.
+    offers_in_app: app-only offers, passed only when pricing a Hash app booking.
     """
     if not available_game:
         return 0.0
@@ -681,6 +682,7 @@ def get_effective_price_for_schedule(vendor_id: int, available_game, booking_dat
     except ValueError:
         return float(available_game.single_slot_price or 0.0)
 
+    from services.app_offers import app_price
     from services.pricing_math import effective_price, slot_window
     if slot_obj is None:
         # Date-only estimates cannot assume that an offer covers an unspecified slot.
@@ -690,8 +692,8 @@ def get_effective_price_for_schedule(vendor_id: int, available_game, booking_dat
     variant = variant_slot_price(vendor_id, getattr(available_game, "id", None), int((end - start).total_seconds() // 60))
     if variant is not None:
         # Rate-card device: the desk's default rate, like the desk (offers are
-        # not applied to rate cards on any channel).
-        return float(variant)
+        # not applied to rate cards on any channel). App-only offers do apply.
+        return float(app_price(variant, variant, offers_in_app, start, end))
     offers = ConsolePricingOffer.query.filter(
         ConsolePricingOffer.vendor_id == vendor_id,
         ConsolePricingOffer.available_game_id == available_game.id,
@@ -699,7 +701,8 @@ def get_effective_price_for_schedule(vendor_id: int, available_game, booking_dat
         ConsolePricingOffer.start_date <= end.date(),
         ConsolePricingOffer.end_date >= start.date(),
     ).all()
-    return float(effective_price(available_game.single_slot_price, offers, start, end))
+    price = effective_price(available_game.single_slot_price, offers, start, end)
+    return float(app_price(price, available_game.single_slot_price, offers_in_app, start, end))
 
 
 def _resolve_available_game_for_vendor(vendor_id: int, console_type: str = None, console_id: int = None, game_id: int = None):
@@ -746,7 +749,7 @@ def _resolve_available_game_for_vendor(vendor_id: int, console_type: str = None,
     return db.session.query(AvailableGame).filter_by(vendor_id=vendor_id).first()
 
 
-def _desk_rate_line_prices(vendor_id, available_game, lines, booked_date):
+def _desk_rate_line_prices(vendor_id, available_game, lines, booked_date, offers_in_app=()):
     """Rate-card checkout prices {key: rupees} for solo app lines [(key, slot)], or {}.
 
     Only when DESK_RATE_CHECKOUT_VENDORS turns it on for this cafe (off by
@@ -754,6 +757,7 @@ def _desk_rate_line_prices(vendor_id, available_game, lines, booked_date):
     standard desk rate card gives a different total than the slot sum, e.g.
     6 x ₹50 slots on a 1h ₹100 / 2h ₹180 / 3h ₹270 card = ₹270, split ₹45 a
     slot. Same rule as GET /api/bookings/rate-quote. {} keeps today's prices.
+    {} too when app-only offers make the slots cost no more than the rate card.
     """
     from services.desk_rate_quote import checkout_enabled, quoted_line_prices
     if not lines or available_game is None or not checkout_enabled(vendor_id):
@@ -767,6 +771,11 @@ def _desk_rate_line_prices(vendor_id, available_game, lines, booked_date):
             get_effective_price_for_schedule(vendor_id, available_game, booked_date, slot) for _, slot in lines
         ]
         prices = quoted_line_prices(lines, slot_prices, cards)
+        if prices and offers_in_app and sum(
+            get_effective_price_for_schedule(vendor_id, available_game, booked_date, slot, offers_in_app)
+            for _, slot in lines
+        ) <= float(sum(prices.values())):
+            return {}
     except Exception:
         current_app.logger.exception(
             "Desk rate checkout pricing failed vendor_id=%s game_id=%s; using slot prices",
@@ -2188,6 +2197,7 @@ def booking_pricing_estimate():
             "booking-pricing-estimate"
             f"|vendor:{vendor_id}"
             f"|game:{game_id or 0}"
+            f"|app:{app_offers.from_hash_app()}"
             f"|qs:{request.query_string.decode('utf-8')}"
             f"|body:{json.dumps(payload, sort_keys=True, separators=(',', ':'))}"
         )
@@ -2226,6 +2236,10 @@ def booking_pricing_estimate():
             get_effective_price_for_schedule(vendor_id, available_game, book_date)
             if book_date else get_effective_price(vendor_id, available_game)
         )
+        offers_in_app = app_offers.request_offers(vendor_id)
+        if offers_in_app and not book_date:
+            effective_price = app_offers.app_price(
+                effective_price, available_game.single_slot_price, app_offers.running(offers_in_app))
 
         slot_unit_price = float(effective_price or 0.0)
         slot_base_price = slot_unit_price * (squad_player_count if uses_multi_slot_units else 1)
@@ -2241,7 +2255,7 @@ def booking_pricing_estimate():
         # wrong, and 0 makes the app add up the slot prices it already listed.
         price_depends_on_slot = (
             book_date is None and not squad_enabled
-            and app_checkout.price_depends_on_slot(vendor_id, available_game.id)
+            and (bool(offers_in_app) or app_checkout.price_depends_on_slot(vendor_id, available_game.id))
         )
 
         extra_controller_qty = 0
@@ -2309,7 +2323,8 @@ def booking_pricing_estimate():
             slots = {s.id: s for s in Slot.query.filter(Slot.id.in_(slot_ids), Slot.gaming_type_id == available_game.id)}
             if len(slots) != len(slot_ids) or len(slot_ids) > 20:
                 return jsonify({"success": False, "message": "slot_ids must be slots of this console"}), 400
-            unit_prices = [float(get_effective_price_for_schedule(vendor_id, available_game, book_date, slots[i]) or 0.0)
+            unit_prices = [float(get_effective_price_for_schedule(
+                vendor_id, available_game, book_date, slots[i], offers_in_app) or 0.0)
                            for i in slot_ids]
             players = squad_player_count if uses_multi_slot_units else 1
             slots_total = sum(unit_prices) * players
@@ -3118,6 +3133,9 @@ def create_booking():
         # Trying again (a lost reply, or back and pay once more) replaces this
         # gamer's own unpaid hold instead of taking a second console.
         app_checkout.release_replaced_holds(user_id, vendor_id, game_id, slot_ids, book_date_obj)
+        # The price the app showed is kept until the booking is paid or accepted.
+        held_in_app = {app_offers.HELD_AT: app_offers.hold_stamp()} if app_offers.from_hash_app() else {}
+        offers_in_app = app_offers.booking_offers(vendor_id, held_in_app)
 
         booking_mappings = []
         repeated_requests = []
@@ -3167,7 +3185,7 @@ def create_booking():
                     socketio=socketio,
                     book_date=book_date_obj,
                     is_pay_at_cafe=is_pay_at_cafe,
-                    squad_details=normalized_squad_details if squad_enabled else None,
+                    squad_details={**(normalized_squad_details if squad_enabled else {}), **held_in_app} or None,
                     slot_units=slot_units,
                 )
                 db.session.flush()
@@ -3255,7 +3273,7 @@ def create_booking():
                         email_desk_rates = _desk_rate_line_prices(
                             int(vendor_id), available_game,
                             [(int(item.get("booking_id")), slot_map.get(int(item.get("slot_id")))) for item in booking_mappings],
-                            book_date_obj,
+                            book_date_obj, offers_in_app,
                         )
                     for line_index, item in enumerate(booking_mappings):
                         slot_id_val = int(item.get("slot_id"))
@@ -3268,6 +3286,7 @@ def create_booking():
                             booking_date=book_date_obj,
                             slot_obj=slot_obj,
                             include_controller=line_index == 0,
+                            offers_in_app=offers_in_app,
                         )
                         if int(item.get("booking_id")) in email_desk_rates and line_pricing.get("pricing_mode") == "solo_only":
                             line_pricing = dict(line_pricing, final_amount=email_desk_rates[int(item.get("booking_id"))])
@@ -4180,10 +4199,11 @@ def confirm_booking():
         # Desk rate card checkout (off unless DESK_RATE_CHECKOUT_VENDORS names this cafe):
         # solo bookings without a pass pay the rate-card total for their run of slots.
         desk_rate_price_by_booking = {}
+        offers_in_app = app_offers.booking_offers(first_game.vendor_id, first_booking.squad_details)
         if not (use_pass or use_hour_pass or squad_enabled) and len(game_ids) == 1:
             desk_rate_price_by_booking = _desk_rate_line_prices(
                 first_game.vendor_id, first_game,
-                [(booking.id, booking.slot) for booking in booking_objects], book_date,
+                [(booking.id, booking.slot) for booking in booking_objects], book_date, offers_in_app,
             )
         if desk_rate_price_by_booking and razorpay_payment is not None:
             # Older app versions still pay the sum of slot prices: if the captured
@@ -4195,13 +4215,19 @@ def confirm_booking():
 
             voucher_percent = checkout_voucher.discount_percentage if checkout_voucher else None
             slot_sum_prices = [
-                float(get_effective_price_for_schedule(first_game.vendor_id, b.game, book_date, b.slot) or 0.0)
+                float(get_effective_price_for_schedule(first_game.vendor_id, b.game, book_date, b.slot, offers_in_app) or 0.0)
                 for b in booking_objects
             ]
             quoted_prices = [desk_rate_price_by_booking[b.id] for b in booking_objects]
             if not _gateway_pays_desk_rate(razorpay_payment.get("amount"), quoted_prices, slot_sum_prices,
                                            extras_total_per_booking, voucher_percent, extra_controller_fare_total):
                 desk_rate_price_by_booking = {}
+
+        if offers_in_app and razorpay_payment is not None and not desk_rate_price_by_booking:
+            offers_in_app = _app_offers_paid_for(
+                razorpay_payment.get("amount"), booking_objects, book_date, offers_in_app, persisted_squad_details,
+                extras_total_per_booking, voucher_code, extra_controller_fare_total,
+            )
 
         for booking_id in booking_ids:
             booking = booking_map.get(booking_id)
@@ -4223,8 +4249,7 @@ def confirm_booking():
                 slot_unit_price = desk_rate_price_by_booking[booking.id]
             else:
                 slot_unit_price = float(get_effective_price_for_schedule(
-                    vendor.id, available_game, book_date, slot_obj) or 0.0)
-
+                    vendor.id, available_game, book_date, slot_obj, offers_in_app) or 0.0)
 
             captain_phone = user.contact_info.phone if user and user.contact_info else ""
             if squad_enabled and not booking.squad_members:
@@ -4803,6 +4828,41 @@ def _gateway_pays_desk_rate(captured_paise, quoted_prices, slot_sum_prices, extr
     old = checkout_expected_paise(slot_sum_prices, extras_per_line, voucher_percent, controller_fare)
     lines = len(quoted_prices)
     return gateway_amount_matches(captured_paise, quoted, lines) or not gateway_amount_matches(captured_paise, old, lines)
+
+
+def _app_offers_paid_for(captured_paise, bookings, book_date, offers, squad, extras_per_line, voucher_code, controller_fare):
+    """The app-only offers this payment was made with.
+
+    Normally `offers`, slot by slot. Released app versions ask for a squad price
+    without naming the slots, so they pay every slot at the price running at that
+    moment; and a price listed just before the offer was created has no discount.
+    Both were our quote, so the paid booking is honoured instead of refused.
+    """
+    game = bookings[0].game
+    vendor_id, players, percent = game.vendor_id, 1, 0.0
+    if squad.get("enabled"):
+        if _requires_multi_console_units(game.game_name or "", vendor_id=vendor_id):
+            players = int(squad.get("player_count") or 1)
+        if str(squad.get("pricing_mode") or "").strip().lower() == "squad_discount":
+            percent = float(squad.get("discount_percent") or 0.0)
+    voucher = (
+        Voucher.query.filter_by(code=voucher_code, user_id=bookings[0].user_id, is_active=True).first()
+        if voucher_code else None
+    )
+    choices = [offers]
+    if squad.get("enabled"):
+        choices.append(app_offers.on_every_slot(offers, bookings[0].squad_details))
+    choices.append([])
+    for choice in choices:
+        units = [
+            get_effective_price_for_schedule(vendor_id, b.game, book_date, b.slot, choice) * players * (1 - percent / 100.0)
+            for b in bookings
+        ]
+        expected = checkout_expected_paise(
+            units, extras_per_line, voucher.discount_percentage if voucher else None, controller_fare)
+        if gateway_amount_matches(captured_paise, expected, len(bookings)):
+            return choice
+    return offers
 
 
 @booking_blueprint.route('/redeem-voucher', methods=['POST'])
@@ -9316,7 +9376,7 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
             desk_rate_price_by_booking.update(_desk_rate_line_prices(
                 vendor_id, group_game,
                 [(row.bookingId, slot_map.get(int(row.slotId)) if row.slotId else None) for row, _ in group],
-                group_date,
+                group_date, app_offers.booking_offers(vendor_id, first_details),
             ))
         for booking in pending_bookings:
             try:
@@ -9385,6 +9445,7 @@ def get_pending_pay_at_cafe_bookings(vendor_id):
                         booking_date=resolved_date,
                         slot_obj=slot_obj,
                         include_controller=key not in notifications_by_key,
+                        offers_in_app=app_offers.booking_offers(vendor_id, details),
                     )
                     if booking.bookingId in desk_rate_price_by_booking and pricing.get("pricing_mode") == "solo_only":
                         pricing = dict(pricing, final_amount=desk_rate_price_by_booking[booking.bookingId])
@@ -9705,6 +9766,7 @@ def accept_pay_at_cafe_booking():
                 vendor_id, available_game,
                 [(row.id, accept_slots.get(row.slot_id)) for row in bookings_to_accept],
                 resolve_booking_booked_date(bookings_to_accept[0]),
+                app_offers.booking_offers(vendor_id, _parse_json_details(bookings_to_accept[0].squad_details)),
             )
         for booking_row in bookings_to_accept:
             available_game = AvailableGame.query.filter_by(id=booking_row.game_id).first()
@@ -9734,6 +9796,7 @@ def accept_pay_at_cafe_booking():
                 booking_date=booked_date,
                 slot_obj=slot_obj,
                 include_controller=not controller_charged,
+                offers_in_app=app_offers.booking_offers(vendor_id, existing_details),
             )
             if float(pricing.get("controller_amount") or 0.0) > 0:
                 controller_charged = True
