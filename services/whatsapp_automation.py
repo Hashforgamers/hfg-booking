@@ -78,7 +78,7 @@ def template_for(kind,prefs,status_rows=None,legacy=None):
         if t:return t
     catalog_kind=KIND_FOR.get(kind,kind)
     if not catalog.ready(catalog_kind,status_rows,legacy):return None
-    item=catalog.entry(catalog_kind)
+    item=catalog.entry(catalog_kind,status_rows)
     return {'name':item['template'],'language':item['language'],'fields':item['fields']}
 
 
@@ -98,7 +98,7 @@ def automate_bookings():
         prefs=preferences(vendor)
         if not (prefs['confirmations'] or prefs['reminders']):continue
         # Persisted confirmed bookings only; pending payments never trigger confirmations.
-        rows=db.session.execute(text(f'''SELECT DISTINCT ON (b.id) b.id,b.created_at,u.name,ci.phone,v.cafe_name,
+        rows=db.session.execute(text(f'''SELECT DISTINCT ON (b.id) b.id,b.created_at,u.name,ci.phone,v.cafe_name,a.game_name,
             t.booked_date,COALESCE(b.custom_start_time,s.start_time) AS start_time,b.status,t.source_channel,
             b.created_at>now()-make_interval(mins=>:window) AS just_booked
             FROM bookings b JOIN available_games a ON a.id=b.game_id JOIN vendors v ON v.id=a.vendor_id
@@ -123,6 +123,7 @@ def automate_bookings():
             day=catalog.format_date(row['booked_date']);clock=catalog.format_time(row['start_time'])
             tokens={'customer':first_name,'cafe':row['cafe_name'],'booking_id':str(row['id']),
                 'date':day,'time':clock,'date and time':f'{day}, {clock}',
+                'setup':row['game_name'] or 'Gaming setup','booking_path':catalog.booking_path(vendor,row['cafe_name']),
                 'booking_url':cafe_booking_url(vendor,prefs,row['cafe_name'])}
             starts_at=start.replace(tzinfo=ZoneInfo('Asia/Kolkata'))
             for kind in ('confirmation','reminder'):
@@ -153,7 +154,7 @@ def booking_enquiry(item):
     if not template:return
     recipient=phone(item.get('from'))
     if db.session.execute(text("SELECT 1 FROM whatsapp_outbox WHERE vendor_id=:v AND recipient=:p AND purpose='booking_link' AND created_at>now()-interval '1 hour'"),{'v':vendor,'p':recipient}).first():return
-    tokens={'booking_url':cafe_booking_url(vendor,prefs,cafe),'cafe':cafe}
+    tokens={'booking_url':cafe_booking_url(vendor,prefs,cafe),'cafe':cafe,'booking_path':catalog.booking_path(vendor,cafe)}
     values=[tokens.get(field.lower(),'') for field in template['fields']]
     if any(not v for v in values):return
     enqueue(vendor,recipient,template,values,'inbound:'+str(item.get('id')),'Customer requested a booking link with BOOK keyword.',purpose='booking_link')

@@ -185,7 +185,8 @@ def send_campaign(vendor_id):
              s=json.dumps({k: len(v) for k, v in skipped.items()}), actor=actor))
     for r in ok:
         message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f'hfg-whatsapp:campaign:{campaign_id}:{r["phone"]}'))
-        tokens = {'customer': (r['name'].split(' ')[0] if r['name'] else '') or 'Gamer', 'cafe': cafe, 'message': note, 'booking_url': url}
+        tokens = {'customer': (r['name'].split(' ')[0] if r['name'] else '') or 'Gamer', 'cafe': cafe, 'message': note, 'booking_url': url,
+                  'booking_path': catalog.booking_path(vendor_id, cafe)}
         values = [tokens.get(f, '') for f in item['fields']]
         db.session.execute(text('''INSERT INTO whatsapp_contacts(vendor_id,recipient,service_consent,marketing_consent,consent_note)
             VALUES(:v,:p,true,true,:n) ON CONFLICT(vendor_id,recipient) DO UPDATE SET marketing_consent=true,consent_note=:n,updated_at=now()'''),

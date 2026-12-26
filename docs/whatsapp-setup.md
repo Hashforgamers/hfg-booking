@@ -54,7 +54,9 @@ Automation fields supported: `customer`, `cafe`, `booking_id`, `date`, `time`, `
 
 ## Message catalog and events
 
-Hash owns every template in `services/whatsapp_catalog.py`. Each one opens with the cafe's own name, because the WhatsApp sender name is always Hash for Gamers. An approved body cannot change without a new Meta review, so give a rewritten message a new template name, deploy, then use **Create and sync with Meta** in super-admin.
+Hash owns every template in `services/whatsapp_catalog.py`. Each one opens with the cafe's own name, because the WhatsApp sender name is always Hash for Gamers. An approved body cannot change without a new Meta review, so give a rewritten message a new template name, deploy, then use **Create and sync with Meta** in super-admin. Move the approved wording to `PREVIOUS` first: a message keeps using its earlier approved design until Meta approves the new one, so a slow review or a rejection never stops messages. Super-admin shows `New design ...` in the message detail meanwhile.
+
+A design may have one link button to the cafe's public Hash page (`/book/<cafe>-<id>`). Its last link part is the `booking_path` field, which is not part of the text. Demo cafes are hidden from the website, so the button shows "page not found" for them.
 
 | Cafe switch | Messages | Sent when |
 | --- | --- | --- |

@@ -126,8 +126,8 @@ def process_one(message_id=None):
         'biz_opaque_callback_data':str(row['id']),
         'template':{'name':row['template'],'language':{'code':row['language']}}}
     if row['parameters']:
-        payload['template']['components'] = [{'type':'body','parameters':[
-            {'type':'text','text':value} for value in row['parameters']]}]
+        from services.whatsapp_catalog import components
+        payload['template']['components'] = components(row['template'], row['parameters'])
     status, provider, error = 'unknown', None, 'Delivery outcome unknown; inspect Meta before resending.'
     try:
         response = requests.post(f"https://graph.facebook.com/{c['API_VERSION']}/{c['PHONE_NUMBER_ID']}/messages",

@@ -34,7 +34,7 @@ def whatsapp_status(vendor_id):
     c=settings();sender_phone=''.join(ch for ch in str(c.get('DISPLAY_PHONE') or '') if ch.isdigit())
     catalog_rows=[dict(kind=k,purpose=catalog.CATALOG[k]['purpose'],title=catalog.CATALOG[k]['title'],
         description=catalog.CATALOG[k]['description'],ready=catalog.ready(k,status_rows,legacy),
-        preview=catalog.preview(k,cafe or None,url)) for k in catalog.KINDS]
+        preview=catalog.preview(k,cafe or None,url,status_rows=status_rows),button=catalog.entry(k,status_rows).get('button')) for k in catalog.KINDS]
     response = jsonify(ledger=[dict(r) for r in ledger],credits=balance,pack_price_paise=int(c.get('PACK_PRICE_PAISE') or 0),pack_size=100,
         sender='Hash for Gamers',sender_phone=sender_phone,configured=live,templates=legacy,
         cafe_name=cafe,preferences=prefs,booking_url=url,booking_code=f'BOOK {vendor_id}',catalog=catalog_rows,stats=dict(stats),
@@ -57,7 +57,8 @@ def catalog_message(vendor_id,body):
     if len(note)<3:raise ValueError('Write a short message for the customer.')
     cafe=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor_id}).scalar() or 'your cafe'
     name=catalog.clean_text(body.get('customer_name') or '',60).split(' ')[0] or 'Gamer'
-    tokens={'customer':name,'cafe':cafe,'message':note,'booking_url':cafe_booking_url(vendor_id,None,cafe)}
+    tokens={'customer':name,'cafe':cafe,'message':note,'booking_url':cafe_booking_url(vendor_id,None,cafe),
+            'booking_path':catalog.booking_path(vendor_id,cafe)}
     values=[tokens.get(f,'') for f in item['fields']]
     if any(not v for v in values):raise ValueError('This message type is not available right now.')
     return {'name':item['template'],'language':item['language'],'fields':item['fields']},values,item['purpose']

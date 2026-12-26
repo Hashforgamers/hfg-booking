@@ -153,7 +153,7 @@ def test_automation_consent_timing_idempotency_and_booking_link(wa):
         {'name':'hfg_update','language':'en','fields':['customer']},
         {'name':'hfg_book','language':'en','fields':['cafe','booking_url']}])})
     wa.db.session.execute(text('''
-        CREATE TABLE available_games(id integer, vendor_id integer);
+        CREATE TABLE available_games(id integer, vendor_id integer, game_name text DEFAULT 'PC');
         CREATE TABLE users(id integer,name text);
         CREATE TABLE contact_info(parent_id integer,parent_type text,phone text);
         CREATE TABLE slots(id integer,start_time time,end_time time);
@@ -286,7 +286,7 @@ def test_webhook_evidence_and_old_api_version(wa):
 
 
 BOOKING_TABLES='''
-    CREATE TABLE available_games(id integer, vendor_id integer);
+    CREATE TABLE available_games(id integer, vendor_id integer, game_name text DEFAULT 'PC');
     CREATE TABLE users(id integer,name text);
     CREATE TABLE contact_info(parent_id integer,parent_type text,phone text);
     CREATE TABLE slots(id integer,start_time time,end_time time);
@@ -346,14 +346,15 @@ def test_cafe_needs_no_template_setup(wa,monkeypatch):
               message='Your PC is ready.\nSee you!',consent=True,consent_note='Customer asked at the desk')
     result=wa.client.post('/api/vendor/1/whatsapp/messages',json=body,headers=wa.headers)
     assert result.status_code==202 and result.json['status']=='sent'
-    assert sent[-1]['to']=='919876543210' and sent[-1]['template']['name']=='hash_visit_update'
+    assert sent[-1]['to']=='919876543210' and sent[-1]['template']['name']=='hash_visit_update_v2'
     assert [p['text'] for p in sent[-1]['template']['components'][0]['parameters']]==['Cafe One','Alex','Your PC is ready. See you!']
     # Offers are off by default; turning them on and ticking consent in the form is enough.
     offer=dict(body,idempotency_key=str(uuid.uuid4()),kind='promotion',message='20% off this weekend')
     assert wa.client.post('/api/vendor/1/whatsapp/messages',json=offer,headers=wa.headers).status_code==409
     wa.client.put('/api/vendor/1/whatsapp/preferences',json={'promotions':True},headers=wa.headers)
     assert wa.client.post('/api/vendor/1/whatsapp/messages',json=offer,headers=wa.headers).status_code==202
-    assert sent[-1]['template']['components'][0]['parameters'][3]['text']=='https://www.hashforgamers.com/book/cafe-one-1'
+    assert sent[-1]['template']['components'][1]==dict(type='button',sub_type='url',index='0',parameters=[dict(type='text',text='cafe-one-1')])
+    assert len(sent[-1]['template']['components'][0]['parameters'])==3
     assert balance(wa)==98
 
 
@@ -369,14 +370,14 @@ def test_booking_updates_start_with_first_pack_and_respect_revocation(wa,monkeyp
     wa.client.put('/api/vendor/1/whatsapp/contacts',json=dict(recipient='9876543211',service_consent=False,marketing_consent=False,consent_note='Asked us not to message'),headers=wa.headers)
     automate_bookings();automate_bookings()
     rows=wa.db.session.execute(text("SELECT recipient,template,parameters FROM whatsapp_outbox ORDER BY template")).all()
-    assert [(r[0],r[1]) for r in rows]==[('919876543210','hash_desk_booking_confirmed'),('919876543210','hash_session_reminder')]
+    assert [(r[0],r[1]) for r in rows]==[('919876543210','hash_desk_booking_confirmed_v2'),('919876543210','hash_session_reminder_v2')]
     confirmation=rows[0][2]
-    assert confirmation[0]=='Cafe One' and confirmation[1]=='Alex' and confirmation[3].endswith(('AM','PM')) and confirmation[4]=='1'
+    assert confirmation[0]=='Cafe One' and confirmation[1]=='Alex' and confirmation[3].endswith(('AM','PM')) and confirmation[4:]==['PC','1','cafe-one-1']
     assert balance(wa)==98
     msg={'id':'inbound-9','from':'919876543299','text':{'body':'book #1'}}
     assert webhook(wa,{'messages':[msg]}).status_code==200
     link=wa.db.session.execute(text("SELECT parameters FROM whatsapp_outbox WHERE purpose='booking_link'")).scalar()
-    assert link==['Cafe One','https://www.hashforgamers.com/book/cafe-one-1']
+    assert link==['Cafe One','cafe-one-1']
 
 
 def test_admin_catalog_overrides_are_validated(wa):
@@ -407,7 +408,7 @@ def test_campaign_checks_numbers_before_charging(wa,monkeypatch):
     result=wa.client.post('/api/vendor/1/whatsapp/campaigns',json=body,headers=wa.headers)
     assert result.status_code==202 and result.json['queued']==2 and balance(wa)==3
     assert sorted(m['to'] for m in sent)==['919812345678','919833333333']
-    assert sent[0]['template']['name']=='hash_cafe_campaign' and sent[0]['template']['components'][0]['parameters'][1]['text'] in ('Asha','Vik')
+    assert sent[0]['template']['name']=='hash_cafe_campaign_v2' and sent[0]['template']['components'][0]['parameters'][1]['text'] in ('Asha','Vik')
     # Same click again does not charge twice; a new campaign today skips the same gamers.
     assert wa.client.post('/api/vendor/1/whatsapp/campaigns',json=body,headers=wa.headers).json['already_sent'] is True
     again=wa.client.post('/api/vendor/1/whatsapp/campaigns/check',json={'recipients':recipients},headers=wa.headers).json
@@ -454,7 +455,7 @@ def test_dispatcher_unlocks_approved_templates(wa,monkeypatch):
     age(6);state['down']=False;dispatch()
     assert len(calls)==3 and catalog.ready('update')
     age(6);dispatch();assert len(calls)==3  # all approved: slow schedule
-    age(361);state['rows']=[dict(r,status='PAUSED') if r['name']=='hash_visit_update' else r for r in state['rows']];dispatch()
+    age(361);state['rows']=[dict(r,status='PAUSED') if r['name']=='hash_visit_update_v2' else r for r in state['rows']];dispatch()
     assert len(calls)==4 and not catalog.ready('update')
     names=[r['name'] for r in wa.client.get('/api/admin/whatsapp/operations',headers={'x-admin-key':'admin-test-key'}).json['webhook_checks']]
     assert 'template_status' not in names
@@ -478,7 +479,8 @@ def test_template_bodies_have_enough_fixed_words(wa):
     for kind,item in catalog.CATALOG.items():
         body=item['body'];variables=re.findall(r'\{\{\d+\}\}',body)
         words=re.findall(r'[A-Za-z]+',re.sub(r'\{\{\d+\}\}','',body))
-        assert len(variables)==len(item['fields']),kind
+        assert len(variables)==len([f for f in item['fields'] if f!='booking_path']),kind
+        assert ('booking_path' in item['fields'])==bool(item['button']) and len(item['button'] or '')<=25,kind
         assert len(words)>=2*len(variables)+1,kind
         assert not body.startswith('{{') and not body.endswith('}}'),kind
 
@@ -567,7 +569,7 @@ def test_online_and_multi_slot_bookings_get_one_message_each(wa,monkeypatch):
         UPDATE transactions SET source_channel='app'"""));wa.db.session.commit()
     automate_bookings();automate_bookings()
     rows=outbox(wa)
-    assert len(rows)==1 and rows[0][0]=='hash_web_booking_confirmed' and rows[0][1][:2]==['Cafe One','Alex'] and rows[0][1][4]=='1'
+    assert len(rows)==1 and rows[0][0]=='hash_web_booking_confirmed_v2' and rows[0][1][:2]==['Cafe One','Alex'] and rows[0][1][5]=='1'
 
 
 def test_cancellation_is_sent_once_for_upcoming_bookings(wa,monkeypatch):
@@ -578,7 +580,7 @@ def test_cancellation_is_sent_once_for_upcoming_bookings(wa,monkeypatch):
         UPDATE bookings SET status='cancelled',updated_at=now()-interval '3 hours' WHERE id=2"""));wa.db.session.commit()
     module.automate_events();module.automate_events()
     rows=outbox(wa)
-    assert [(t,p[4]) for t,p in rows]==[('hash_booking_cancelled','1')] and balance(wa)==99
+    assert [(t,p[4]) for t,p in rows]==[('hash_booking_cancelled_v2','1')] and balance(wa)==99
 
 
 def test_bill_covers_the_visit_once_it_is_over_and_paid(wa,monkeypatch):
@@ -614,8 +616,8 @@ def test_membership_pass_and_credit_messages(wa,monkeypatch):
         INSERT INTO monthly_credit_ledgers VALUES(1,1,'charge',700,(now() AT TIME ZONE 'Asia/Kolkata')::date),(2,1,'payment',200,NULL),(3,2,'charge',50,(now() AT TIME ZONE 'Asia/Kolkata')::date)"""));wa.db.session.commit()
     module.automate_events();module.automate_events()
     rows=outbox(wa)
-    assert [(t,p[1],p[2]) for t,p in rows]==[('hash_credit_payment_due','Asha','₹500'),('hash_membership_active','Asha','Pro'),
-        ('hash_membership_active','Vik','Day Pass'),('hash_membership_expiring','Vik','Basic')]
+    assert [(t,p[1],p[2]) for t,p in rows]==[('hash_credit_payment_due_v2','Asha','₹500'),('hash_membership_active_v2','Asha','Pro'),
+        ('hash_membership_active_v2','Vik','Day Pass'),('hash_membership_expiring_v2','Vik','Basic')]
     assert all(p[0]=='Cafe One' for _,p in rows) and balance(wa)==96
 
 
@@ -625,17 +627,50 @@ def test_broken_event_source_does_not_stop_the_others(wa,monkeypatch):
     wa.db.session.execute(text("DROP TABLE user_passes;UPDATE bookings SET status='cancelled',updated_at=now()"));wa.db.session.commit()
     monkeypatch.setattr(module,'SOURCES',{k:module.SOURCES[k] for k in ('memberships','cancellations')})
     module.automate_events()
-    assert [t for t,_ in outbox(wa)]==['hash_booking_cancelled']
+    assert [t for t,_ in outbox(wa)]==['hash_booking_cancelled_v2']
 
 
 def test_every_message_opens_with_the_cafe_name():
+    import re
     source=(ROOT/'services/whatsapp_catalog.py').read_text()
     import ast
     tree=next(n for n in ast.parse(source).body if isinstance(n,ast.Assign) and n.targets[0].id=='CATALOG')
     for item in tree.value.values:
         values={k.arg:ast.literal_eval(k.value) for k in item.keywords}
         body,fields=values['body'],values['fields']
-        assert fields[0]=='cafe' and '*{{1}}*' in body.split('\n')[0]
+        assert fields[0]=='cafe' and '{{1}}' in re.search(r'\*(.+?)\*',body.split('\n')[0]).group(1)
         assert not body.startswith('{{') and not body.rstrip('.!').endswith('}}') and len(body)<=1024
-        assert sorted(set(__import__('re').findall(r'\{\{(\d+)\}\}',body)),key=int)==[str(i+1) for i in range(len(fields))]
+        assert sorted(set(re.findall(r'\{\{(\d+)\}\}',body)),key=int)==[str(i+1) for i in range(len([f for f in fields if f!='booking_path']))]
         assert values['category'] in ('UTILITY','MARKETING')
+
+
+def test_earlier_design_keeps_sending_until_the_new_one_is_approved(wa,monkeypatch):
+    import controllers.whatsapp_operations as operations
+    from services import whatsapp_catalog as catalog
+    wa.billing.save_config({'WABA_ID':'456','TEMPLATES':'[]'})
+    old=[{'name':e['template'],'language':'en','status':'APPROVED'} for e in catalog.PREVIOUS.values()]
+    state={'rows':old};created=[]
+    monkeypatch.setattr(operations.requests,'get',lambda url,**kw:SimpleNamespace(ok=True,json=lambda:{'data':state['rows']}))
+    monkeypatch.setattr(operations.requests,'post',lambda url,json=None,**kw:(created.append(json),SimpleNamespace(ok=True,status_code=200,json=lambda:{'status':'PENDING'}))[1])
+    assert operations.refresh_catalog_statuses() and created==[]
+    assert all(catalog.ready(k) for k in catalog.KINDS) and catalog.entry('confirmation')['template']=='hash_desk_booking_confirmed'
+    wa.client.post('/api/admin/whatsapp/catalog/sync',headers={'x-admin-key':'admin-test-key'})
+    assert len(created)==12 and all(c['name'].endswith('_v2') for c in created)
+    button=next(c for c in created if c['name']=='hash_special_offer_v2')['components'][2]['buttons'][0]
+    assert button['url']=='https://www.hashforgamers.com/book/{{1}}' and button['example']==['https://www.hashforgamers.com/book/your-cafe-1']
+    # One new design is rejected, the rest are approved: only the rejected one stays on its earlier design.
+    state['rows']=old+[{'name':e['template'],'language':'en','status':'REJECTED' if k=='update' else 'APPROVED','rejected_reason':'INCORRECT_CATEGORY'}
+                       for k,e in catalog.CATALOG.items()]
+    wa.client.post('/api/admin/whatsapp/catalog/sync',headers={'x-admin-key':'admin-test-key'})
+    assert all(catalog.ready(k) for k in catalog.KINDS)
+    assert catalog.entry('update')['template']=='hash_visit_update' and 'REJECTED (INCORRECT_CATEGORY)' in catalog.statuses()['update']['detail']
+    assert catalog.entry('confirmation')['template']=='hash_desk_booking_confirmed_v2'
+    assert catalog.components('hash_visit_update',['Cafe One','Alex','Hi'])==[dict(type='body',parameters=[dict(type='text',text=v) for v in ('Cafe One','Alex','Hi')])]
+
+
+def test_saved_names_never_break_the_bold_text(wa):
+    from services import whatsapp_catalog as catalog
+    body=catalog.components('hash_visit_update',[' Hash *Gaming*  Cafe ','rahul','20% off *today*'])[0]['parameters']
+    assert [p['text'] for p in body]==['Hash Gaming Cafe','Rahul','20% off *today*']
+    assert '*Booking confirmed at Vortex*' in catalog.preview('confirmation','Vortex ')
+    assert catalog.components('hfg_update',['Alex '])==[dict(type='body',parameters=[dict(type='text',text='Alex')])]
