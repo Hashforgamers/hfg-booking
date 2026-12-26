@@ -152,9 +152,10 @@ def number_status(vendor_id):
         result[raw] = 'stopped' if number in opted else 'unreachable' if number in dead else 'valid' if number in reached else 'unknown'
     from services.whatsapp_automation import preferences
     balance = db.session.execute(text('SELECT credits FROM whatsapp_wallet WHERE vendor_id=:v'), {'v': vendor_id}).scalar() or 0
-    # Whether a booking made now would get a confirmation, so the desk form only offers a switch that works.
-    confirmations = bool(configured() and balance > 0 and preferences(vendor_id)['confirmations'] and catalog.ready('confirmation'))
-    return jsonify(numbers=result, confirmations=confirmations)
+    # Whether a booking made now would get a confirmation. The desk form tells staff why when it would not.
+    blocked = ('setup' if not configured() or not catalog.ready('confirmation')
+               else 'switched_off' if not preferences(vendor_id)['confirmations'] else 'no_messages' if balance <= 0 else None)
+    return jsonify(numbers=result, confirmations=blocked is None, confirmations_blocked=blocked)
 
 
 @whatsapp_campaigns.get('/vendor/<int:vendor_id>/whatsapp/campaigns')

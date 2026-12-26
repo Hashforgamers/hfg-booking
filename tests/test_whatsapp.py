@@ -797,13 +797,17 @@ def test_staff_can_switch_whatsapp_off_for_one_booking(wa,monkeypatch):
     from services.whatsapp_automation import automate_bookings
     sync_all_approved(wa,monkeypatch)
     wa.db.session.execute(text(BOOKING_TABLES));wa.db.session.commit()
-    can_confirm=lambda:wa.client.post('/api/vendor/1/whatsapp/numbers',json={'phones':[]},headers=wa.headers).json['confirmations']
-    assert can_confirm() is False  # no messages left
-    fund(wa);assert can_confirm() is True
+    def blocked():
+        body=wa.client.post('/api/vendor/1/whatsapp/numbers',json={'phones':[]},headers=wa.headers).json
+        assert body['confirmations'] is (body['confirmations_blocked'] is None)
+        return body['confirmations_blocked']
+    assert blocked()=='no_messages'
+    fund(wa);assert blocked() is None
     for booking in (1,2):add_booking(wa,booking,'Alex',f'987654321{booking}')
     wa.db.session.execute(text("""UPDATE whatsapp_cafe_settings SET enabled_since=now()-interval '1 day';
         UPDATE bookings SET squad_details='{"enabled": false, "whatsapp_off": true}' WHERE id=2"""));wa.db.session.commit()
     automate_bookings()
     assert {r[0] for r in wa.db.session.execute(text('SELECT recipient FROM whatsapp_outbox'))}=={'919876543211'}
     wa.client.put('/api/vendor/1/whatsapp/preferences',json={'confirmations':False},headers=wa.headers)
-    assert can_confirm() is False
+    assert blocked()=='switched_off'
+    wa.billing.save_config({'ENABLED':'false'});assert blocked()=='setup'
