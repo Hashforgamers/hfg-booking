@@ -811,3 +811,50 @@ def test_staff_can_switch_whatsapp_off_for_one_booking(wa,monkeypatch):
     wa.client.put('/api/vendor/1/whatsapp/preferences',json={'confirmations':False},headers=wa.headers)
     assert blocked()=='switched_off'
     wa.billing.save_config({'ENABLED':'false'});assert blocked()=='setup'
+
+
+@pytest.fixture
+def low(wa,monkeypatch):
+    """Low message alerts: alert() is what the bell shows, emails() what the dispatcher sent."""
+    sent=[];mail=types.ModuleType('services.hash_mail');mail.send_template=lambda key,to,values:sent.append((key,to,values))
+    monkeypatch.setitem(sys.modules,'services.hash_mail',mail)
+    monkeypatch.delitem(sys.modules,'services.whatsapp_low_credit',raising=False)
+    module=importlib.import_module('services.whatsapp_low_credit')
+    wa.db.session.execute(text("CREATE TABLE contact_info(parent_id integer,parent_type text,email text);INSERT INTO contact_info VALUES(1,'vendor','owner@cafe.test')"));wa.db.session.commit()
+    def emails():
+        module.send_low_message_emails();module.send_low_message_emails()
+        result=[(key,values) for key,to,values in sent if to==['owner@cafe.test']];sent.clear();return result
+    def spend(n,campaign=None):
+        for _ in range(n):
+            mid=str(uuid.uuid4());assert wa.billing.credit(1,-1,'send:'+mid)
+            wa.db.session.execute(text("""INSERT INTO whatsapp_outbox(id,vendor_id,recipient,template,language,parameters,consent_note,actor,status,campaign_id)
+                VALUES(:i,1,'919876543210','t','en','[]','ok','automation','delivered',:c)"""),{'i':mid,'c':campaign})
+        wa.db.session.commit()
+    def top_up(n,ref):
+        wa.billing.credit(1,n,ref);wa.db.session.commit()
+    return SimpleNamespace(emails=emails,spend=spend,top_up=top_up,
+        alert=lambda:wa.client.get('/api/vendor/1/whatsapp/low-messages',headers=wa.headers).json['alert'])
+
+
+def test_low_messages_alert_once_per_level_and_again_after_a_top_up(wa,low):
+    assert low.alert() is None and low.emails()==[]  # never had messages
+    low.top_up(25,'purchase:a');assert low.alert() is None and low.emails()==[]
+    low.spend(6)
+    alert=low.alert();assert (alert['level'],alert['credits'],alert['pack_price_paise'])==('low',19,10000)
+    [(key,values)]=low.emails();assert key=='cafe.whatsapp_low' and values['messages_left']=='19' and values['pack']=='100 messages for ₹100'
+    assert values['top_up_url'].endswith('/account?section=notification-preferences&topup=1')
+    low.spend(19);assert low.alert()['level']=='out' and [k for k,_ in low.emails()]==['cafe.whatsapp_out']
+    low.top_up(1,'refund:x');assert low.alert()['level']=='low' and low.emails()==[]
+    low.top_up(300,'purchase:b');assert low.alert() is None and low.emails()==[]
+    low.spend(290,str(uuid.uuid4()));assert low.alert()['since']!=alert['since'] and [k for k,_ in low.emails()]==['cafe.whatsapp_low']
+
+
+def test_busy_cafes_are_warned_earlier_but_campaigns_do_not_count(wa,low):
+    low.top_up(150,'purchase:a');low.spend(60,str(uuid.uuid4()));assert low.alert() is None
+    low.spend(40);alert=low.alert();assert (alert['level'],alert['credits'],alert['days_left'])==('low',50,1)
+
+
+def test_low_message_alert_is_private_and_skips_demo_cafes(wa,low,monkeypatch):
+    assert wa.client.get('/api/vendor/2/whatsapp/low-messages',headers=wa.headers).status_code==403
+    low.top_up(5,'purchase:a');monkeypatch.setattr('utils.demo_mode.side_effects_blocked',lambda v:True)
+    assert low.alert()['level']=='low' and low.emails()==[]

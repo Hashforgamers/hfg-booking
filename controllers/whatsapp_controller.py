@@ -46,6 +46,16 @@ def whatsapp_status(vendor_id):
     return response
 
 
+@whatsapp.get('/vendor/<int:vendor_id>/whatsapp/low-messages')
+@require_vendor_permission('account.manage')
+def low_messages(vendor_id):
+    """The bell alert for people who can top up, or null."""
+    from services.whatsapp_low_credit import low_message_alert
+    response=jsonify(alert=low_message_alert(vendor_id))
+    response.headers['Cache-Control']='no-store'
+    return response
+
+
 def catalog_message(vendor_id,body):
     """Simple send: the cafe picks update or offer and types a note; Hash fills the template."""
     from services import whatsapp_catalog as catalog
@@ -222,6 +232,7 @@ def register_whatsapp(app):
         from services.whatsapp_automation import automate_bookings
         from services.whatsapp_events import automate_events
         from services.whatsapp_plan_messages import grant_plan_messages
+        from services.whatsapp_low_credit import send_low_message_emails
         db.session.execute(text("UPDATE whatsapp_outbox SET status='unknown',error='Dispatch interrupted. Inspect Meta before resending.',updated_at=now() WHERE status='sending' AND updated_at<now()-interval '5 minutes'"))
         db.session.commit()
         # Before the automations, so a plan's new messages can be used straight away.
@@ -231,3 +242,4 @@ def register_whatsapp(app):
         for _ in range(100):
             if not process_one():break
         refresh_catalog_statuses()
+        send_low_message_emails()
