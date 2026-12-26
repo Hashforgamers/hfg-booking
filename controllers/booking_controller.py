@@ -8520,6 +8520,17 @@ def _collect_vendor_user_ids(vendor_id_int: int):
     return user_ids
 
 
+def _user_contacts(user_ids):
+    """Oldest contact row of each player, as {user_id: ContactInfo}, in one query."""
+    contacts = {}
+    rows = ContactInfo.query.filter(
+        ContactInfo.parent_id.in_(user_ids), ContactInfo.parent_type == "user"
+    ).order_by(ContactInfo.id)
+    for contact in rows:
+        contacts.setdefault(contact.parent_id, contact)
+    return contacts
+
+
 @booking_blueprint.route('/vendor/<string:vendor_id>/users', methods=['GET', 'POST', 'OPTIONS'])
 def get_user_details(vendor_id):
     try:
@@ -8700,9 +8711,10 @@ def get_user_details(vendor_id):
             .all()
         )
 
+        contacts = _user_contacts([user.id for user in users])
         user_list = []
         for user in users:
-            contact = ContactInfo.query.filter_by(parent_id=user.id, parent_type="user").first()
+            contact = contacts.get(user.id)
             user_list.append({
                 "id": user.id,
                 "name": user.name,
@@ -11592,16 +11604,16 @@ def get_slot_bookings(vendor_id, records_view=False):
 
         current_app.logger.info(f"Found {len(bookings_query)} bookings")
         
+        # Players and their contact details in two queries, however many bookings there are.
+        user_ids = {booking.user_id for booking in bookings_query if booking.user_id}
+        users = {user.id: user for user in User.query.filter(User.id.in_(user_ids))}
+        contacts = _user_contacts(list(users))
+
         # Format response
         bookings_data = []
         for booking in bookings_query:
-            # Get user details
-            user = User.query.filter_by(id=booking.user_id).first()
-            # ✅ FIXED: Changed user_id to parent_id and added parent_type filter
-            contact_info = ContactInfo.query.filter_by(
-                parent_id=user.id,
-                parent_type='user'
-            ).first() if user else None
+            user = users.get(booking.user_id)
+            contact_info = contacts.get(booking.user_id) if user else None
             
             # Get meal selections
             meals = []
