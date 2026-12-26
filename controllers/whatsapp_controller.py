@@ -131,6 +131,25 @@ def queue_whatsapp(vendor_id):
     return jsonify(id=message_id,queued=True,status=current[0],error=current[1]),202
 
 
+# Meta reports why a message failed only in the delivery callback, as a numeric code.
+# Cafes read these texts, so the ones only Hash can fix say so. Every failed message is refunded.
+FAILURE_REASONS={
+    '131042':'Hash is finishing WhatsApp billing with Meta.',
+    '131031':'Meta has paused the Hash WhatsApp account. Hash needs to fix this.',
+    '131048':'Meta is limiting the Hash number for now. Try again later.',
+    '131026':'This number cannot receive WhatsApp messages.',
+    '131021':'This is the number Hash sends from, so it cannot receive messages.',
+    '131049':'Meta limits how many offers a gamer gets. Wait at least 24 hours.',
+    '131050':'This gamer stopped offers on WhatsApp.',
+}
+
+
+def failure_reason(item):
+    codes=[str(e.get('code')) for e in item.get('errors') or [] if isinstance(e,dict) and str(e.get('code')).isdigit()]
+    if not codes:return 'WhatsApp delivery failed.'
+    return f"{FAILURE_REASONS.get(codes[0],'WhatsApp delivery failed.')} (Meta code {codes[0]})"
+
+
 @whatsapp.route('/whatsapp/webhook',methods=['GET','POST'])
 def whatsapp_webhook():
     c=settings()
@@ -152,11 +171,12 @@ def whatsapp_webhook():
                 state=item.get('status')
                 if state not in ('sent','delivered','read','failed'):continue
                 db.session.execute(text("""UPDATE whatsapp_outbox SET status=:state,provider_id=COALESCE(provider_id,:pid),
-                    error=CASE WHEN :state='failed' THEN 'WhatsApp delivery failed.' ELSE NULL END,updated_at=now()
+                    error=:reason,updated_at=now()
                     WHERE (provider_id=:pid OR id::text=:callback)
                     AND status NOT IN ('read','suppressed','failed')
                     AND (status!='delivered' OR :state='read')"""),
-                    dict(state=state,pid=item.get('id'),callback=item.get('biz_opaque_callback_data','')))
+                    dict(state=state,pid=item.get('id'),callback=item.get('biz_opaque_callback_data',''),
+                         reason=failure_reason(item) if state=='failed' else None))
                 if state=='failed' and any(str(e.get('code')) in ('131026','131021','131051') for e in item.get('errors',[]) if isinstance(e,dict)):
                     # Not a WhatsApp number (or cannot receive): skip it for 30 days instead of spending credits.
                     try:dead=phone(item.get('recipient_id'))
