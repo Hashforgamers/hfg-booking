@@ -474,3 +474,23 @@ def test_untouched_whatsapp_switch_follows_the_cafe_setting(env, monkeypatch, ca
     monkeypatch.setattr(whatsapp_automation, "preferences", lambda vendor: {"desk_confirmation_default": cafe_default})
     off = lambda choice: (env.details(env.start(whatsappConfirmation=choice)) or {}).get("whatsapp_off")
     assert off("default") is (None if cafe_default else True)
+
+
+def test_a_walkin_booked_by_name_again_stays_one_gamer(env):
+    who = dict(players=1, desk=False, game=20, console=21, userId=None, phone="", email="")
+    env.bc._ensure_vendor_booking_field_preferences_table()
+    env.run("INSERT INTO vendor_booking_field_preferences(vendor_id,require_phone) VALUES (1,false)")
+    env.db.session.commit()
+
+    def booked_by(bid):
+        # They have left: the station and its slots are free for the next booking.
+        env.run("DELETE FROM vendor_1_dashboard"); env.run("DELETE FROM cafe_slot_reservations")
+        env.run("UPDATE vendor_1_slot SET available_slot=2,is_available=true")
+        env.run("UPDATE vendor_1_console_availability SET is_available=true"); env.db.session.commit()
+        return env.one("SELECT user_id FROM bookings WHERE id=:b", b=bid)
+
+    first = booked_by(env.start(name="Bhanu", **who))
+    assert booked_by(env.start(name="bhanu", **who)) == first
+    assert env.one("SELECT count(*) FROM users WHERE lower(name)='bhanu'") == 1
+    assert booked_by(env.start(name="Bhanu", **{**who, "phone": "9845654785"})) != first  # a phone says who they are
+    assert booked_by(env.start(name="Rahul", **who)) != first

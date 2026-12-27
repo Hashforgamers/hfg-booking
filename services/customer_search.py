@@ -2,6 +2,7 @@
 from sqlalchemy import text
 
 from services.cafe_gamers import saved_gamers_ready
+from services.walkin_gamers import one_per_name
 
 
 def search_booked_customers(session, vendor_id, query, field, limit):
@@ -9,6 +10,7 @@ def search_booked_customers(session, vendor_id, query, field, limit):
     the cafe has opened a gamer credit account for or saved at the desk (they may not
     have booked yet).
     """
+    limit = max(1, min(int(limit), 25))
     saved = saved_gamers_ready(session)
     columns = {
         "name": ["lower(u.name)"],
@@ -82,5 +84,6 @@ def search_booked_customers(session, vendor_id, query, field, limit):
         ORDER BY u.id DESC
         LIMIT :limit
     """), {"vendor_id": int(vendor_id), "prefix": prefix + "%", "word": "% " + prefix + "%",
-           "plus91": "+91" + prefix + "%", "limit": max(1, min(int(limit), 25))}).mappings().all()
-    return [dict(row) for row in rows]
+           "plus91": "+91" + prefix + "%", "limit": limit * 4}).mappings().all()
+    # Read a few more than asked: repeats of one walk-in are shown once.
+    return one_per_name(session, vendor_id, [dict(row) for row in rows])[:limit]
