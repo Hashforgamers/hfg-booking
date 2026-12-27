@@ -1,12 +1,13 @@
 import unittest
 from sqlalchemy import create_engine, text
-from services import cafe_gamers
+from services import cafe_gamers, walkin_gamers
 from services.customer_search import search_booked_customers
 
 
 class CustomerSearchTests(unittest.TestCase):
     def setUp(self):
         cafe_gamers._ready = False  # each test has its own database
+        walkin_gamers._known_tables.clear()
         self.engine = create_engine('sqlite://')
         self.addCleanup(self.engine.dispose)
         self.db = self.engine.connect()
@@ -76,6 +77,42 @@ class CustomerSearchTests(unittest.TestCase):
         for field, query in [('name', 'sharma'), ('all', 'Sharma'), ('phone', '98111'), ('all', '98111'), ('phone', '+9198111')]:
             self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, query, field, 8)], [6000], (field, query))
         self.assertEqual(search_booked_customers(self.db, 7, 'harma', 'name', 8), [])
+
+    def _add_walkins(self):
+        self.db.execute(text("INSERT INTO users VALUES (7500, 'Bhanu'), (7639, 'bhanu'), (7641, 'Bhanu'), "
+                             "(7642, 'Bhanu'), (7700, 'Bhanu')"))
+        self.db.execute(text("INSERT INTO contact_info VALUES (7500, 'user', NULL, NULL), (7639, 'user', 'nophone-ab', "
+                             "'noemail_ab@hash.local'), (7641, 'user', NULL, NULL), (7642, 'user', '9876501234', NULL), "
+                             "(7700, 'user', NULL, NULL)"))
+        self.db.execute(text('INSERT INTO transactions VALUES (1, 7, 7500), (2, 7, 7639), (3, 7, 7641), (4, 7, 7642), (5, 8, 7700)'))
+
+    def test_a_walkin_known_only_by_name_is_shown_once(self):
+        self._add_walkins()
+        # The one with a phone stays separate; the other cafe's Bhanu is never shown.
+        self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, 'bha', 'name', 8)], [7642, 7641])
+        self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, '', 'all', 3)], [7642, 7641, 4])
+
+    def test_booking_by_name_reuses_the_walkin_search_shows(self):
+        self._add_walkins()
+        self.assertEqual(walkin_gamers.find_walkin(self.db, 7, ' BHANU '), 7641)
+        self.assertEqual(walkin_gamers.find_walkin(self.db, 8, 'Bhanu'), 7700)
+        for name in ('Bhan', '', 'Recent Customer'):  # part of a name, no name, a gamer with a phone
+            self.assertIsNone(walkin_gamers.find_walkin(self.db, 7, name), name)
+
+    def test_a_walkin_with_a_credit_account_is_never_matched_or_hidden(self):
+        self._add_walkins()
+        self.db.execute(text("INSERT INTO monthly_credit_accounts VALUES (1, 7, 7641, 'Bhanu', NULL, NULL, NULL)"))
+        self.assertEqual(walkin_gamers.find_walkin(self.db, 7, 'Bhanu'), 7639)
+        self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, 'bhanu', 'name', 8)], [7642, 7641, 7639])
+
+    def test_a_kid_account_or_wallet_balance_is_never_matched_by_name(self):
+        self._add_walkins()
+        self.db.execute(text('CREATE TABLE cafe_managed_accounts (vendor_id INTEGER, user_id INTEGER)'))
+        self.db.execute(text('CREATE TABLE cafe_wallets (vendor_id INTEGER, user_id INTEGER, balance INTEGER, reserved INTEGER)'))
+        self.db.execute(text('INSERT INTO cafe_managed_accounts VALUES (7, 7641)'))
+        self.db.execute(text('INSERT INTO cafe_wallets VALUES (7, 7639, 5000, 0), (7, 7500, 0, 0)'))
+        self.assertEqual(walkin_gamers.find_walkin(self.db, 7, 'Bhanu'), 7500)
+        self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, 'bhanu', 'name', 8)], [7642, 7641, 7639, 7500])
 
 
 if __name__ == '__main__':

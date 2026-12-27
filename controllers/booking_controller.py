@@ -5797,6 +5797,11 @@ def new_booking(vendor_id, payload=None):
                 )
                 if existing_contact and existing_contact.parent_id:
                     user = User.query.filter_by(id=existing_contact.parent_id).first()
+            else:
+                # Only a name: the same walk-in as last time, not a new gamer per booking.
+                from services.walkin_gamers import find_walkin
+                walkin_id = find_walkin(db.session, vendor_id, name)
+                user = db.session.get(User, walkin_id) if walkin_id else None
 
         if not user:
             # Name-only walk-ins get NULL phone/email (never a made-up number).
