@@ -165,3 +165,56 @@ def test_large_overtime_is_now_much_lower(hourly_models, monkeypatch):
     # Slot rate would be 5h x Rs 60 = Rs 300; the card prices 6h at Rs 30/h = 180
     # minus the Rs 60 booked hour = Rs 120.
     assert q["pricing_source"] == "rate_card" and q["amount"] == 120
+
+
+FREE_CARDS = {
+    "flat whole session": [rule(60, unit=0)],
+    "much cheaper long sessions": [rule(60, 1, 60), rule(25, 61)],
+    "zero price": [rule(0)],
+}
+
+
+@pytest.mark.parametrize("rules", FREE_CARDS.values(), ids=FREE_CARDS.keys())
+def test_card_never_makes_extra_time_free(hourly_models, monkeypatch, rules):
+    # Booked 8-9 PM, played to 10:21 PM: 1h 21m extra at the Rs 60/h slot rate.
+    q = priced(monkeypatch, [card("pc", rules, name="4+")], datetime(2026, 11, 21, 22, 21))
+    assert q["pricing_source"] == "slot_rate" and q["rate_card"] is None
+    assert q["amount"] == 81 and q["rate_per_hour"] == 60
+
+
+def test_free_card_bills_the_whole_squad_at_the_slot_rate(hourly_models, monkeypatch):
+    q = priced(monkeypatch, [card("pc", [rule(60, unit=0)])], datetime(2026, 11, 21, 22, 0),
+               b=booking(player_count=3, enabled=True), multiplier=3)
+    assert q["amount"] == 180 and q["amount_covers_squad"]
+
+
+def test_free_card_still_subtracts_already_recorded(hourly_models, monkeypatch):
+    q = priced(monkeypatch, [card("pc", [rule(60, unit=0)])], datetime(2026, 11, 21, 22, 0), recorded=25)
+    assert q["gross_amount"] == 60 and q["amount"] == 35
+
+
+def test_paid_card_is_preferred_over_a_free_one(hourly_models, monkeypatch):
+    for cards in ([card("a", [rule(60, unit=0)]), card("b", [rule(40)])],
+                  [card("a", [rule(40)]), card("b", [rule(60, unit=0)])]):
+        q = priced(monkeypatch, cards, datetime(2026, 11, 21, 22, 0))
+        assert q["pricing_source"] == "rate_card" and q["amount"] == 40
+
+
+def test_no_extra_time_is_still_free(hourly_models, monkeypatch):
+    q = priced(monkeypatch, [card("pc", [rule(60, unit=0)])], datetime(2026, 11, 21, 20, 50))
+    assert q["overtime_seconds"] == 0 and q["amount"] == 0
+
+
+def test_cafe_that_does_not_charge_extra_time(hourly_models, monkeypatch):
+    from services import extra_time_setting
+    monkeypatch.setattr(extra_time_setting, "charges_extra_time", lambda *a: False)
+    for cards in ([], [card("pc", [rule(40)])]):
+        # 5 hours over: nothing to bill, so the desk is not asked when play ended either.
+        q = priced(monkeypatch, cards, datetime(2026, 11, 22, 2, 0))
+        assert q["overtime_seconds"] == 5 * 3600 and q["amount"] == 0 and q["rate_per_hour"] == 0
+        assert q["charge_extra_time"] is False and not q["needs_end_time"] and q["rate_card"] is None
+
+
+def test_extra_time_is_charged_by_default(hourly_models, monkeypatch):
+    q = priced(monkeypatch, [], datetime(2026, 11, 21, 22, 0))
+    assert q["charge_extra_time"] is True and q["amount"] == 60
