@@ -9,7 +9,7 @@ from sqlalchemy import text
 from db.extensions import db
 from services.vendor_access import require_vendor_permission
 from services.whatsapp import settings,configured
-from services.whatsapp_billing import read_config,save_config,SECRET_FIELDS,grant_purchase,pack_size
+from services.whatsapp_billing import read_config,save_config,SECRET_FIELDS,grant_purchase,grant_from_admin,pack_size,ADMIN_GRANT,DEFAULT_PACK_SIZE,MAX_ADMIN_GRANT
 
 whatsapp_payments=Blueprint('whatsapp_payments',__name__)
 
@@ -51,6 +51,47 @@ def config():
 def wallets():
     rows=db.session.execute(text('SELECT w.vendor_id,v.cafe_name,w.credits FROM whatsapp_wallet w JOIN vendors v ON v.id=w.vendor_id ORDER BY w.vendor_id')).mappings()
     return jsonify(wallets=[dict(r) for r in rows])
+
+
+@whatsapp_payments.get('/admin/cafes/<int:vendor_id>/whatsapp-credits')
+@admin
+def cafe_credits(vendor_id):
+    """One cafe's balance and latest top-ups. hfg-onboard calls this for the super admin console."""
+    if not db.session.execute(text('SELECT 1 FROM vendors WHERE id=:v'),{'v':vendor_id}).first():
+        return jsonify(success=False,code='not_found',message='Cafe not found.'),404
+    return jsonify(success=True,**credit_summary(vendor_id))
+
+
+@whatsapp_payments.post('/admin/cafes/<int:vendor_id>/whatsapp-credits')
+@admin
+def add_cafe_credits(vendor_id):
+    """{"credits": 100, "idempotency_key": uuid}. Sending the same key again never adds twice."""
+    body=request.get_json(silent=True)
+    body=body if isinstance(body,dict) else {}
+    amount=body.get('credits')
+    if isinstance(amount,bool) or not isinstance(amount,int) or not 1<=amount<=MAX_ADMIN_GRANT:
+        return jsonify(success=False,code='invalid',message=f'Enter a whole number of messages from 1 to {MAX_ADMIN_GRANT:,}.'),400
+    try:key=str(uuid.UUID(str(body.get('idempotency_key'))))
+    except ValueError:return jsonify(success=False,code='invalid',message='Refresh the page and try again.'),400
+    if not db.session.execute(text('SELECT 1 FROM vendors WHERE id=:v'),{'v':vendor_id}).first():
+        return jsonify(success=False,code='not_found',message='Cafe not found.'),404
+    added=grant_from_admin(vendor_id,amount,key)
+    actor=' '.join(str(body.get('actor') or 'Hash admin').split())[:80]
+    current_app.logger.info('WhatsApp credits added vendor_id=%s credits=%s actor=%s',vendor_id,added,actor)
+    return jsonify(success=True,added=added,**credit_summary(vendor_id))
+
+
+def credit_summary(vendor_id):
+    balance=db.session.execute(text('SELECT credits FROM whatsapp_wallet WHERE vendor_id=:v'),{'v':vendor_id}).scalar() or 0
+    rows=db.session.execute(text("""SELECT delta,reference,created_at FROM whatsapp_credit_ledger
+        WHERE vendor_id=:v AND delta>0 AND reference NOT LIKE 'refund:%' ORDER BY id DESC LIMIT 10"""),{'v':vendor_id}).mappings()
+    def source(reference):
+        if reference.startswith(ADMIN_GRANT):return 'admin'
+        return 'plan' if reference.startswith('plan:') else 'purchase'
+    top_ups=[dict(credits=r['delta'],source=source(r['reference']),at=r['created_at'].isoformat()) for r in rows]
+    try:size=pack_size(settings())
+    except ValueError:size=DEFAULT_PACK_SIZE  # settings unreadable; the balance is still correct
+    return dict(credits=balance,pack_size=size,max_credits=MAX_ADMIN_GRANT,top_ups=top_ups)
 
 
 def gateway():
