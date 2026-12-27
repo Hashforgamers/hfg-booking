@@ -18,6 +18,8 @@ from services import whatsapp_catalog as catalog
 DEFAULTS={'confirmations':True,'reminders':True,'updates':True,'promotions':False,'booking_link':True,
           # Newer messages start off, so a cafe only spends credits on them after choosing to.
           'cancellations':False,'invoices':False,'memberships':False,'credit_dues':False,
+          # Where the WhatsApp switch starts on a new desk booking. Staff can still change it per booking.
+          'desk_confirmation_default':True,
           'reminder_minutes':60,'confirmation_template':'','reminder_template':'','booking_template':'','booking_url':''}
 TOKENS={'customer','cafe','booking_id','date','time','date and time','booking_url'}
 # A walk-in often starts the minute it is booked, so its confirmation may go out this long after booking.

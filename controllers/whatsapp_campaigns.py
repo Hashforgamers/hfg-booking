@@ -153,8 +153,9 @@ def number_status(vendor_id):
     from services.whatsapp_automation import preferences
     balance = db.session.execute(text('SELECT credits FROM whatsapp_wallet WHERE vendor_id=:v'), {'v': vendor_id}).scalar() or 0
     # Whether a booking made now would get a confirmation, so the desk form only offers a switch that works.
-    confirmations = bool(configured() and balance > 0 and preferences(vendor_id)['confirmations'] and catalog.ready('confirmation'))
-    return jsonify(numbers=result, confirmations=confirmations)
+    prefs = preferences(vendor_id)
+    confirmations = bool(configured() and balance > 0 and prefs['confirmations'] and catalog.ready('confirmation'))
+    return jsonify(numbers=result, confirmations=confirmations, confirmation_default=prefs['desk_confirmation_default'])
 
 
 @whatsapp_campaigns.get('/vendor/<int:vendor_id>/whatsapp/campaigns')
