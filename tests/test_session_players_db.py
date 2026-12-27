@@ -466,3 +466,11 @@ def test_whatsapp_can_be_switched_off_for_one_booking(env, players, choice):
     extra = {} if choice is None else {"whatsappConfirmation": choice}
     details = env.details(env.start(players=players, **extra)) or {}
     assert details.get("whatsapp_off") is (True if choice is False else None)
+
+
+@pytest.mark.parametrize("cafe_default", [True, False])
+def test_untouched_whatsapp_switch_follows_the_cafe_setting(env, monkeypatch, cafe_default):
+    from services import whatsapp_automation
+    monkeypatch.setattr(whatsapp_automation, "preferences", lambda vendor: {"desk_confirmation_default": cafe_default})
+    off = lambda choice: (env.details(env.start(whatsappConfirmation=choice)) or {}).get("whatsapp_off")
+    assert off("default") is (None if cafe_default else True)

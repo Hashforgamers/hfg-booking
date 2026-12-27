@@ -6328,6 +6328,13 @@ def new_booking(vendor_id, payload=None):
             if credit_limit_error:
                 return jsonify(credit_limit_error), 400
 
+        # False: staff switched WhatsApp off. "default": staff left the switch alone, so the cafe's setting decides.
+        whatsapp_choice = data.get("whatsappConfirmation")
+        whatsapp_off = whatsapp_choice is False
+        if whatsapp_choice == "default":
+            from services.whatsapp_automation import preferences as whatsapp_preferences
+            whatsapp_off = not whatsapp_preferences(vendor_id)["desk_confirmation_default"]
+
         for booking in bookings:
             if squad_enabled:
                 # Keep the rate the group was priced on and the extension link set above:
@@ -6335,8 +6342,8 @@ def new_booking(vendor_id, payload=None):
                 kept = booking.squad_details if isinstance(booking.squad_details, dict) else {}
                 booking.squad_details = {**{k: kept[k] for k in ("desk_pricing", "extends_booking_id") if k in kept},
                                          **normalized_squad_details}
-            if data.get("whatsappConfirmation") is False:
-                # Staff switched WhatsApp off for this booking; services.whatsapp_automation reads it.
+            if whatsapp_off:
+                # No WhatsApp for this booking; services.whatsapp_automation reads it.
                 quiet_details = dict(booking.squad_details or {})
                 quiet_details.setdefault("enabled", False)
                 quiet_details["whatsapp_off"] = True

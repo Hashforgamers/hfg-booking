@@ -807,3 +807,13 @@ def test_staff_can_switch_whatsapp_off_for_one_booking(wa,monkeypatch):
     assert {r[0] for r in wa.db.session.execute(text('SELECT recipient FROM whatsapp_outbox'))}=={'919876543211'}
     wa.client.put('/api/vendor/1/whatsapp/preferences',json={'confirmations':False},headers=wa.headers)
     assert can_confirm() is False
+
+
+def test_cafe_chooses_where_the_desk_switch_starts(wa):
+    start=lambda:wa.client.post('/api/vendor/1/whatsapp/numbers',json={'phones':[]},headers=wa.headers).json['confirmation_default']
+    save=lambda value:wa.client.put('/api/vendor/1/whatsapp/preferences',json={'desk_confirmation_default':value},headers=wa.headers)
+    assert start() is True
+    assert save('no').status_code==400 and start() is True
+    assert save(False).status_code==200 and start() is False
+    prefs=wa.client.get('/api/vendor/1/whatsapp/preferences',headers=wa.headers).json
+    assert prefs['confirmations'] is True and prefs['desk_confirmation_default'] is False
