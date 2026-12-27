@@ -216,8 +216,11 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
     # The rate card is used only when it is no dearer than the old slot-rate
     # charge for the same play (gross x squad multiplier). This change can
     # therefore only lower what a gamer pays for extra time, never raise it.
+    # A card never makes extra time free: a flat "whole session" price or a much
+    # cheaper long-session rate gives Rs 0, and the slot rate is billed instead.
     source = "slot_rate"
-    if card_price is not None and card_price <= gross * multiplier:
+    card_is_free = card_price is not None and card_price <= 0 < gross * multiplier
+    if card_price is not None and not card_is_free and card_price <= gross * multiplier:
         source = "rate_card"
         gross = card_price
         if seconds:
@@ -231,6 +234,11 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
         # charged three times it.
         gross = gross * multiplier
         hourly = hourly * multiplier
+    from services.extra_time_setting import charges_extra_time
+    charged = charges_extra_time(session, vendor_id)
+    if not charged:
+        # Cafe setting "Charge extra time: No": the time is shown, never billed.
+        gross, hourly, source = 0.0, 0.0, "slot_rate"
     return {
         "booking_id": booking.id,
         "scheduled_end": end.isoformat(),
@@ -249,7 +257,8 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
         # amount is the whole squad's price (rate card, or slot rate x squad
         # multiplier), so /extraBooking must not multiply it again.
         "amount_covers_squad": source == "rate_card" or multiplier > 1,
-        "needs_end_time": played_until is None and seconds > STALE_OVERTIME_SECONDS,
+        "charge_extra_time": charged,
+        "needs_end_time": charged and played_until is None and seconds > STALE_OVERTIME_SECONDS,
         "stale_after_seconds": STALE_OVERTIME_SECONDS,
         "server_time": now.isoformat(),
     }

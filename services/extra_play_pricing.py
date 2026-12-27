@@ -9,7 +9,8 @@ Rule: extra play costs the MARGINAL rate-card price of the whole session,
 so the gamer keeps every benefit the owner designed: longer sessions reach
 cheaper duration tiers, per-player and whole-group rules apply to the squad,
 and game-title overrides still win. Callers then cap the result at the old
-slot-rate price, so this pricing can only ever lower an overtime charge.
+slot-rate price, so this pricing can only ever lower an overtime charge. A card
+that would make extra play free is not used: callers bill the slot rate.
 """
 import math
 from decimal import Decimal, ROUND_HALF_UP
@@ -124,11 +125,19 @@ def candidate_cards(cards, *, pricing_mode="slot", stored_profile=None, game_tit
 
 
 def best_extra_price(cards, booked_minutes, extra_minutes, players, paid_base=None):
-    """(price, card) for the cheapest card that can price the extra play, or (None, None)."""
+    """(price, card) for the cheapest card with a price above zero for the extra play.
+
+    A zero price is returned only when every matching card gives zero (a flat
+    "whole session" price, or a much cheaper long-session rate); callers then
+    bill the slot rate instead. (None, None) when no card can price it.
+    """
     best = (None, None)
     for card in cards:
         price = marginal_extra(card["definition"], booked_minutes, extra_minutes, players, paid_base)
-        if price is not None and (best[0] is None or price < best[0]):
+        if price is None:
+            continue
+        # A free card is only the answer when no other card has a price.
+        if best[0] is None or (price > 0 and (best[0] <= 0 or price < best[0])):
             best = (price, card)
     return best
 
