@@ -706,6 +706,28 @@ def test_admin_sets_the_price_and_size_of_a_pack(wa,monkeypatch):
     assert balance(wa)==250
 
 
+def test_admin_sees_and_adds_cafe_credits(wa):
+    url='/api/admin/cafes/1/whatsapp-credits';admin={'x-admin-key':'admin-test-key'}
+    assert wa.client.get(url).status_code==401 and wa.client.post(url,json={'credits':5}).status_code==401
+    empty=wa.client.get(url,headers=admin).json
+    assert (empty['credits'],empty['pack_size'],empty['top_ups'])==(0,100,[])
+    add=lambda n,key=None,to=url:wa.client.post(to,json={'credits':n,'idempotency_key':key or str(uuid.uuid4()),'actor':'Asha'},headers=admin)
+    for bad in (0,-5,1.5,'50',True,None,10001):assert add(bad).status_code==400
+    assert add(5,'not-a-uuid').status_code==400
+    assert add(5,to='/api/admin/cafes/99/whatsapp-credits').json['code']=='not_found'
+    assert wa.client.get('/api/admin/cafes/99/whatsapp-credits',headers=admin).status_code==404
+    key=str(uuid.uuid4())
+    assert (add(250,key).json['credits'],add(250,key).json['credits'],balance(wa))==(250,250,250)
+    # The same key for another cafe is that cafe's own top-up.
+    assert add(40,key,'/api/admin/cafes/2/whatsapp-credits').json['credits']==40 and balance(wa)==250
+    wa.billing.credit(1,-1,'send:x');wa.billing.credit(1,1,'refund:x');wa.billing.credit(1,30,'plan:7:20261201:30');wa.billing.credit(1,100,'purchase:'+str(uuid.uuid4()));wa.db.session.commit()
+    body=wa.client.get(url,headers=admin).json
+    assert body['credits']==380 and [(t['credits'],t['source']) for t in body['top_ups']]==[(100,'purchase'),(30,'plan'),(250,'admin')]
+    # The cafe sees it as messages added, and it never counts as money collected.
+    assert wa.client.get('/api/vendor/1/whatsapp',headers=wa.headers).json['ledger'][-1]['reference'].startswith('purchase:')
+    assert wa.client.get('/api/admin/whatsapp/operations',headers=admin).json['purchases']['packs']==0
+
+
 def test_pack_size_needs_its_migration(wa):
     wa.db.session.execute(text('ALTER TABLE whatsapp_purchases DROP CONSTRAINT whatsapp_purchases_credits_check; ALTER TABLE whatsapp_purchases ADD CONSTRAINT whatsapp_purchases_credits_check CHECK(credits=100)'));wa.db.session.commit()
     with pytest.raises(ValueError,match='20261226_whatsapp_pack_size'):wa.billing.save_config({'PACK_SIZE':'250'})

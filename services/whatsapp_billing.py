@@ -9,6 +9,9 @@ SECRET_FIELDS={'ACCESS_TOKEN','APP_SECRET','VERIFY_TOKEN','PAYMENT_WEBHOOK_SECRE
 CONFIG_FIELDS=SECRET_FIELDS|{'ENABLED','PHONE_NUMBER_ID','API_VERSION','TEMPLATES','PACK_PRICE_PAISE','PACK_SIZE','WABA_ID','CATALOG','BOOKING_CONSENT','DISPLAY_PHONE'}
 DEFAULT_PACK_SIZE=100
 MAX_PACK_SIZE=100000
+MAX_ADMIN_GRANT=10000
+# Starts with 'purchase:' so the cafe dashboard lists it as "Messages added".
+ADMIN_GRANT='purchase:admin:'
 
 
 def _config_cipher():
@@ -97,6 +100,17 @@ def refund_message(message_id):
     row=db.session.execute(text('SELECT vendor_id FROM whatsapp_outbox WHERE id=:id'),{'id':message_id}).first()
     if row and db.session.execute(text('SELECT 1 FROM whatsapp_credit_ledger WHERE reference=:r'),{'r':'send:'+str(message_id)}).first():
         credit(row[0],1,'refund:'+str(message_id))
+
+
+def grant_from_admin(vendor_id,credits,key):
+    """Add messages given by Hash. Returns what this key added, also when the request is repeated."""
+    from services.whatsapp_automation import ensure_settings
+    reference=f'{ADMIN_GRANT}{vendor_id}:{key}'
+    credit(vendor_id,credits,reference)
+    ensure_settings(vendor_id)
+    added=db.session.execute(text('SELECT delta FROM whatsapp_credit_ledger WHERE reference=:r'),{'r':reference}).scalar()
+    db.session.commit()
+    return added
 
 
 def grant_purchase(client,order_id,payment_id,vendor_id=None):
