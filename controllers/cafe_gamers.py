@@ -1,10 +1,11 @@
-"""Front Desk: save a gamer who isn't playing now, with no booking and no charge."""
-from flask import Blueprint, current_app, jsonify, request
+"""Gamers of a cafe: save one who isn't playing now, and combine repeated records of one person."""
+from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from db.extensions import db
 from services.cafe_gamers import create_account, find_account, is_cafe_gamer, saved_gamers_ready
+from services.combine_gamers import CombineError, combine, undo
 from services.credit_workflow import person_name
 from services.member_profiles import clean_details, save_details
 from services.memberships import MembershipError
@@ -48,3 +49,47 @@ def add_gamer(vendor_id):
         current_app.logger.exception("add_gamer failed vendor_id=%s", vendor_id)
         return jsonify(success=False, error="Could not save the gamer. Please retry."), 503
     return jsonify(success=True, created=created, already_added=already, gamer=gamer), 200 if already else 201
+
+
+def _actor():
+    staff = (getattr(g, "vendor_claims", None) or {}).get("staff")
+    staff = staff if isinstance(staff, dict) else {}
+    return {"staff_id": staff.get("id") or staff.get("staff_id") or "owner", "staff_name": staff.get("name") or "Owner"}
+
+
+def _change(vendor_id, work):
+    """Run ``work``, save it, and drop the cached booking lists of the gamers it touched."""
+    from controllers.booking_controller import _invalidate_user_bookings_cache
+    try:
+        result, user_ids = work()
+        db.session.commit()
+    except CombineError as error:
+        db.session.rollback()
+        return jsonify(success=False, error=str(error)), error.status
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("combine gamers failed vendor_id=%s", vendor_id)
+        return jsonify(success=False, error="Could not combine these gamers. Nothing was changed; please retry."), 503
+    for user_id in user_ids:
+        _invalidate_user_bookings_cache(user_id)
+    return jsonify(success=True, **result), 200
+
+
+@cafe_gamers.post("/vendor/<int:vendor_id>/gamers/combine")
+@require_vendor_permission("booking.manage")
+def combine_gamers(vendor_id):
+    """Body: keep_id, combine_ids. Everything the others have at this cafe moves to keep_id."""
+    body = request.get_json(silent=True) or {}
+    keep_id, others = body.get("keep_id"), body.get("combine_ids")
+    if not isinstance(others, list):
+        return jsonify(success=False, error="Choose the gamers to combine."), 400
+    return _change(vendor_id, lambda: (combine(vendor_id, keep_id, others, _actor()), [keep_id, *others]))
+
+
+@cafe_gamers.post("/vendor/<int:vendor_id>/gamers/combine/<int:combine_id>/undo")
+@require_vendor_permission("booking.manage")
+def undo_combine(vendor_id, combine_id):
+    def work():
+        result = undo(vendor_id, combine_id, _actor())
+        return result, result.pop("user_ids")
+    return _change(vendor_id, work)
