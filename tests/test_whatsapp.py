@@ -48,7 +48,7 @@ def wa(monkeypatch):
     campaigns=importlib.import_module('controllers.whatsapp_campaigns');app.register_blueprint(campaigns.whatsapp_campaigns,url_prefix='/api')
     service=importlib.import_module('services.whatsapp');billing=importlib.import_module('services.whatsapp_billing')
     with app.app_context():
-        db.session.execute(text(f'CREATE SCHEMA {schema}'));db.session.execute(text('CREATE TABLE vendors(id integer primary key,cafe_name text); INSERT INTO vendors VALUES(1,\'Cafe One\'),(2,\'Cafe Two\')'));db.session.commit()
+        db.session.execute(text(f'CREATE SCHEMA {schema}'));db.session.execute(text('CREATE TABLE vendors(id integer primary key,cafe_name text,display_name text); INSERT INTO vendors(id,cafe_name) VALUES(1,\'Cafe One\'),(2,\'Cafe Two\')'));db.session.commit()
         db.session.execute(text((ROOT/'sql/20261116_whatsapp.sql').read_text()));db.session.execute(text((ROOT/'sql/20261205_whatsapp_managed_templates.sql').read_text()));db.session.execute(text((ROOT/'sql/20261226_whatsapp_pack_size.sql').read_text()));db.session.commit()
         billing.save_config(dict(ENABLED='true',PHONE_NUMBER_ID='123',API_VERSION='v27.0',ACCESS_TOKEN='secret-token',APP_SECRET='app-secret',VERIFY_TOKEN='verify-secret',PAYMENT_WEBHOOK_SECRET='pay-secret',PACK_PRICE_PAISE='10000',TEMPLATES=json.dumps([{'name':'hfg_update','language':'en','fields':['customer']}])) )
         client=app.test_client();headers={'X-Test-Vendor':'1'}
@@ -577,6 +577,36 @@ def test_online_and_multi_slot_bookings_get_one_message_each(wa,monkeypatch):
     automate_bookings();automate_bookings()
     rows=outbox(wa)
     assert len(rows)==1 and rows[0][0]=='hash_web_booking_confirmed_v2' and rows[0][1][:2]==['Cafe One','Alex'] and rows[0][1][5]=='1'
+
+
+def test_messages_use_the_display_name(wa,monkeypatch):
+    from services.whatsapp_automation import automate_bookings
+    module=events(wa,monkeypatch,cancellations=True)
+    sent=[]
+    monkeypatch.setattr(wa.service.requests,'post',lambda url,json=None,**kw:(sent.append(json),SimpleNamespace(ok=True,json=lambda:{'messages':[{'id':'wamid.d'+str(len(sent))}]}))[1])
+    wa.db.session.execute(text("UPDATE vendors SET display_name=' Neon Arena ' WHERE id=1"))
+    wa.db.session.execute(text("UPDATE whatsapp_cafe_settings SET enabled_since=now()-interval '1 day'"))
+    for booking in (1,2):add_booking(wa,booking,'Alex',f'987654321{booking}')
+    wa.db.session.execute(text("UPDATE bookings SET status='cancelled',updated_at=now() WHERE id=2"));wa.db.session.commit()
+
+    status=wa.client.get('/api/vendor/1/whatsapp',headers=wa.headers).json
+    assert status['cafe_name']=='Neon Arena' and status['booking_url'].endswith('/book/neon-arena-1')
+    assert all('Neon Arena' in c['preview'] and 'Cafe One' not in c['preview'] for c in status['catalog'])
+
+    automate_bookings();module.automate_events()
+    assert webhook(wa,{'messages':[{'id':'inbound-dn','from':'919876543213','text':{'body':'BOOK 1'}}]}).status_code==200
+    update=dict(idempotency_key=str(uuid.uuid4()),recipient='9876543214',kind='update',message='We are open till 2 AM.',consent=True,consent_note='Customer opted in at desk')
+    assert wa.client.post('/api/vendor/1/whatsapp/messages',json=update,headers=wa.headers).status_code==202
+    campaign=dict(idempotency_key=str(uuid.uuid4()),name='Weekend',message='Get 20% off.',recipients=[{'phone':'9876543215','name':'Vik'}],consent=True)
+    assert wa.client.post('/api/vendor/1/whatsapp/campaigns',json=campaign,headers=wa.headers).status_code==202
+    rows=wa.db.session.execute(text('SELECT purpose,parameters FROM whatsapp_outbox')).all()
+    assert {r[0] for r in rows}>={'confirmations','reminders','cancellations','booking_link','updates'} and len(rows)==6
+    assert all(r[1][0]=='Neon Arena' for r in rows)
+
+
+def test_blank_display_name_falls_back_to_the_registered_name(wa):
+    wa.db.session.execute(text("UPDATE vendors SET display_name='  ' WHERE id=1"));wa.db.session.commit()
+    assert wa.client.get('/api/vendor/1/whatsapp',headers=wa.headers).json['cafe_name']=='Cafe One'
 
 
 def test_cancellation_is_sent_once_for_upcoming_bookings(wa,monkeypatch):

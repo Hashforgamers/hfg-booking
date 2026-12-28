@@ -20,7 +20,7 @@ LABELS={'confirmations':'Booking confirmation','reminders':'Session reminder','b
 @whatsapp.get('/vendor/<int:vendor_id>/whatsapp')
 @require_vendor_permission('account.manage')
 def whatsapp_status(vendor_id):
-    from services.whatsapp_automation import preferences,cafe_booking_url
+    from services.whatsapp_automation import preferences,cafe_booking_url,cafe_public_name
     from services import whatsapp_catalog as catalog
     rows = db.session.execute(text("""SELECT id,recipient,template,purpose,status,error,actor,created_at
         FROM whatsapp_outbox WHERE vendor_id=:v ORDER BY created_at DESC LIMIT 50"""),{'v':vendor_id}).mappings()
@@ -29,7 +29,7 @@ def whatsapp_status(vendor_id):
     stats=db.session.execute(text("""SELECT count(*) FILTER(WHERE status IN ('sent','delivered','read')) AS sent,
         count(*) FILTER(WHERE status IN ('delivered','read')) AS delivered,count(*) FILTER(WHERE status='read') AS read
         FROM whatsapp_outbox WHERE vendor_id=:v AND created_at>=date_trunc('month',now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'"""),{'v':vendor_id}).mappings().one()
-    cafe=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor_id}).scalar() or ''
+    cafe=cafe_public_name(vendor_id) or ''
     prefs=preferences(vendor_id);url=cafe_booking_url(vendor_id,prefs,cafe)
     status_rows=catalog.statuses();legacy=templates();live=bool(configured())
     c=settings();sender_phone=''.join(ch for ch in str(c.get('DISPLAY_PHONE') or '') if ch.isdigit())
@@ -49,14 +49,14 @@ def whatsapp_status(vendor_id):
 def catalog_message(vendor_id,body):
     """Simple send: the cafe picks update or offer and types a note; Hash fills the template."""
     from services import whatsapp_catalog as catalog
-    from services.whatsapp_automation import cafe_booking_url
+    from services.whatsapp_automation import cafe_booking_url,cafe_public_name
     kind=body.get('kind')
     if kind not in ('update','promotion'):raise ValueError('Choose an update or an offer.')
     if not catalog.ready(kind):raise LookupError('Hash is finishing WhatsApp setup for this message type. Please try again shortly.')
     item=catalog.entry(kind)
     note=catalog.clean_text(body.get('message'),300)
     if len(note)<3:raise ValueError('Write a short message for the customer.')
-    cafe=db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'),{'v':vendor_id}).scalar() or 'your cafe'
+    cafe=cafe_public_name(vendor_id) or 'your cafe'
     name=catalog.clean_text(body.get('customer_name') or '',60).split(' ')[0] or 'Gamer'
     tokens={'customer':name,'cafe':cafe,'message':note,'booking_url':cafe_booking_url(vendor_id,None,cafe),
             'booking_path':catalog.booking_path(vendor_id,cafe)}
