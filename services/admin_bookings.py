@@ -252,7 +252,7 @@ def search_bookings(search="", day=None, state="all", page=1, now=None):
     total = db.session.execute(text(f"SELECT count(*) {source}"), params).scalar()
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(max(1, page), pages)
-    hits = db.session.execute(text(f"""SELECT b.id,g.vendor_id,v.cafe_name {source}
+    hits = db.session.execute(text(f"""SELECT b.id,g.vendor_id,COALESCE(NULLIF(trim(v.display_name),''),v.cafe_name) AS cafe_name {source}
         ORDER BY {'b.id::text=:exact DESC,' if search else ''}b.id DESC LIMIT {PAGE_SIZE} OFFSET :off"""), {**params, "off": (page - 1) * PAGE_SIZE}).mappings().all()
     by_cafe = {}
     for hit in hits:
