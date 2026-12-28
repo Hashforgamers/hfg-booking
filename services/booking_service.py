@@ -366,6 +366,18 @@ class BookingService:
         log.info("create_booking.slot_meta cid=%s start=%s end=%s console_id=%s",
                  cid, start_time, end_time, console_id)
 
+        # The slot row is locked: refuse stations that are out of service, and
+        # app or website bookings over the number the cafe offers online.
+        from services.live_slot_capacity import load_console_holds, out_of_service_units
+        from services.online_consoles import has_room
+        broken = out_of_service_units(load_console_holds(vendor_id, [game_id]), int(game_id), date_value, start_time, end_time)
+        if int(available_slot) - broken < slot_units:
+            log.warning("create_booking.out_of_service cid=%s vendor_id=%s slot_id=%s date=%s", cid, vendor_id, slot_id, date_value)
+            raise ValueError("The remaining stations are out of service for this slot.")
+        if not has_room(vendor_id, game_id, slot_id, date_value, slot_units, squad_details):
+            log.info("create_booking.online_limit cid=%s vendor_id=%s slot_id=%s date=%s", cid, vendor_id, slot_id, date_value)
+            raise ValueError("Slot is fully booked for this date.")
+
         # STEP 3: Atomic decrement on vendor slot row
         try:
             from services.slot_capacity import reserve_slot

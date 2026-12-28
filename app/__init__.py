@@ -123,6 +123,8 @@ def create_app():
     app.register_blueprint(early_release_blueprint, url_prefix='/api')
     from controllers.extra_time_controller import extra_time_blueprint
     app.register_blueprint(extra_time_blueprint, url_prefix='/api')
+    from controllers.online_consoles_controller import online_consoles_blueprint
+    app.register_blueprint(online_consoles_blueprint, url_prefix='/api')
     from controllers.booking_details_controller import booking_details_blueprint
     app.register_blueprint(booking_details_blueprint, url_prefix='/api')
     from controllers.session_players_controller import session_players_blueprint

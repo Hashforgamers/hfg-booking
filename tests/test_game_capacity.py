@@ -31,7 +31,7 @@ def listing_scope(raw, total, booked=None, qr=None, repaired=None):
         AvailableGame=SimpleNamespace(query=query), SLOTS_SINGLE_CACHE_TTL_SEC=0,
         jsonify=lambda data: SimpleNamespace(json=data, headers={}),
         _load_vendor_slot_rows=lambda *args: [(1, True, raw, clock_time(9), clock_time(10))],
-        load_console_holds=lambda *args: {}, free_console_capacity=lambda *args: 99,
+        load_console_holds=lambda *args: {}, out_of_service_units=lambda *args: 0, request_room=lambda *args: lambda *a: None, free_console_capacity=lambda *args: 99,
         _load_booking_counts=lambda *args: booked or {}, _expected_blocks_for_date=lambda *args: None,
         sync_game_capacity=lambda *args: total, _load_qr_held_units=lambda *args: qr or {},
         _repair_leaked_capacity=repair, _slot_price_lookup=lambda *args: (lambda game, base, *rest: base))

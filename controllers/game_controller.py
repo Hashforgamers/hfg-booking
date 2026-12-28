@@ -12,6 +12,7 @@ import os
 import pytz
 from threading import Lock
 from sqlalchemy import func
+from services.online_consoles import online_menu
 from services.vendor_access import require_vendor_permission
 from services.console_catalog_service import (
     get_merged_console_catalog,
@@ -67,7 +68,7 @@ def get_games_by_vendor_id(vendor_id):
     cache_key = f"{vendor_id}:{today_dt.date().isoformat()}"
     cached_payload = _games_cache_get(cache_key, now)
     if cached_payload is not None:
-        response = jsonify(cached_payload)
+        response = jsonify(online_menu(vendor_id, cached_payload))
         response.headers["X-Cache"] = "HIT"
         response.headers["X-Response-Time-ms"] = f"{(time.perf_counter() - started_at) * 1000:.2f}"
         return response, 200
@@ -188,7 +189,7 @@ def get_games_by_vendor_id(vendor_id):
         "missing_catalog_pricing": missing_catalog_pricing,
     }
     _games_cache_set(cache_key, payload, now)
-    response = jsonify(payload)
+    response = jsonify(online_menu(vendor_id, payload))
     response.headers["X-Cache"] = "MISS"
     response.headers["X-Response-Time-ms"] = f"{(time.perf_counter() - started_at) * 1000:.2f}"
     return response, 200
