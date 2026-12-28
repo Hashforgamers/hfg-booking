@@ -114,8 +114,8 @@ def build_message(vendor_id, body):
     note = catalog.clean_text(body.get('message'), 300)
     if len(note) < 3:
         raise ValueError('Write your offer first.')
-    cafe = db.session.execute(text('SELECT cafe_name FROM vendors WHERE id=:v'), {'v': vendor_id}).scalar() or 'your cafe'
-    from services.whatsapp_automation import cafe_booking_url
+    from services.whatsapp_automation import cafe_booking_url, cafe_public_name
+    cafe = cafe_public_name(vendor_id) or 'your cafe'
     return item, note, cafe, cafe_booking_url(vendor_id, None, cafe)
 
 
