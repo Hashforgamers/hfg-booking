@@ -1,7 +1,8 @@
 from flask import Blueprint, jsonify, current_app, request
 from models.slot import Slot
-from services.live_slot_capacity import load_console_holds, free_console_capacity
+from services.live_slot_capacity import load_console_holds, free_console_capacity, out_of_service_units
 from services.game_capacity import sync_game_capacity
+from services.online_consoles import request_room
 from services.slot_capacity import booking_units
 from flask_socketio import emit
 from db.extensions import db
@@ -559,6 +560,7 @@ def get_slots_on_game_id(vendorId, gameId, date):
         qr_units = _load_qr_held_units(vendorId, [formatted_date])
         live_holds = load_console_holds(vendorId, [int(gameId)])
         expected_blocks = _expected_blocks_for_date(vendorId, formatted_date)
+        online_room = request_room(vendorId, [(row[0], gameId) for row in result], [formatted_date])
 
         slot_price = _slot_price_lookup(vendorId, [int(gameId)], [formatted_date], app_offers)
         slots_by_key = {}
@@ -578,8 +580,13 @@ def get_slots_on_game_id(vendorId, gameId, date):
             # decremented by booking flow (including PC squad slot_units). Never inflate
             # availability above this value via booking-row count heuristics.
             resolved_available = min(raw_available, computed_available) if bool(row[1]) else 0
+            resolved_available = max(resolved_available - out_of_service_units(
+                live_holds, int(gameId), formatted_date, slot_start, slot_end), 0)
             resolved_available = min(resolved_available, free_console_capacity(
                 live_holds, int(gameId), formatted_date, slot_start, slot_end))
+            room = online_room(gameId, slot_id, formatted_date)
+            if room is not None:
+                resolved_available = min(resolved_available, room)
             slot_is_available = resolved_available > 0
 
             candidate = {
@@ -715,6 +722,7 @@ def get_slots_batch(vendorId):
         booking_counts = _load_booking_counts(vendorId, game_ids, formatted_dates)
         qr_units = _load_qr_held_units(vendorId, formatted_dates)
         live_holds = load_console_holds(vendorId, game_ids)
+        online_room = request_room(vendorId, [(row[0], row[8]) for row in result], formatted_dates)
         expected_blocks_by_date = {
             d: _expected_blocks_for_date(vendorId, d) for d in formatted_dates
         }
@@ -742,8 +750,13 @@ def get_slots_batch(vendorId):
                 computed_available - int(qr_units.get((int(row[0]), day_key), 0)))
             # Keep DB availability authoritative; count-based estimate is only a cap.
             resolved_available = min(raw_available, computed_available) if bool(row[2]) else 0
+            resolved_available = max(resolved_available - out_of_service_units(
+                live_holds, game_id, date_obj, row[4], row[5]), 0)
             resolved_available = min(resolved_available, free_console_capacity(
                 live_holds, game_id, date_obj, row[4], row[5]))
+            room = online_room(game_id, row[0], day_key)
+            if room is not None:
+                resolved_available = min(resolved_available, room)
             slot_is_available = resolved_available > 0
             
             candidate = {

@@ -29,7 +29,7 @@ def test_single_slot_listing_does_not_offer_disabled_capacity(free_capacity):
         jsonify=lambda data: SimpleNamespace(json=data, headers={}),
         _load_vendor_slot_rows=lambda *args: [(1,False,3,clock_time(9),clock_time(10)),
                                               (2,True,2,clock_time(10),clock_time(11))],
-        load_console_holds=lambda *args: {}, free_console_capacity=lambda *args: free_capacity,
+        load_console_holds=lambda *args: {}, out_of_service_units=lambda *args: 0, request_room=lambda *args: lambda *a: None, free_console_capacity=lambda *args: free_capacity,
         _load_booking_counts=lambda *args: {}, _expected_blocks_for_date=lambda *args: None,
         sync_game_capacity=lambda *args: 3, _load_qr_held_units=lambda *args: {},
         _repair_leaked_capacity=lambda vendor, slot, day, raw, floor: raw,
@@ -98,7 +98,7 @@ def test_batch_listing_does_not_offer_disabled_capacity():
              time=SimpleNamespace(time=lambda:1,perf_counter=lambda:1),
              _slots_batch_cache_lock=threading.Lock(),_slots_batch_cache={},SLOTS_BATCH_CACHE_TTL_SEC=0,
              _ensure_slots_for_date=lambda *args:None,_force_slot_refresh=lambda:True,
-             load_console_holds=lambda *args:{}, free_console_capacity=lambda *args:3,
+             load_console_holds=lambda *args:{}, out_of_service_units=lambda *args: 0, request_room=lambda *args: lambda *a: None, free_console_capacity=lambda *args:3,
              _load_booking_counts=lambda *args:{},_expected_blocks_for_date=lambda *args:None,
              jsonify=lambda data:SimpleNamespace(json=data,headers={}),current_app=SimpleNamespace(logger=Mock())))
     response,status=scope['get_slots_batch'](1)
