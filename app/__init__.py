@@ -149,6 +149,8 @@ def create_app():
         r"^/api/bookings$", r"^/api/bookings/confirm$", r"^/api/create_order$", r"^/api/redeem-voucher$",
     ))
     install_demo_guard(app)
+    from services.staff_activity import install_staff_activity
+    install_staff_activity(app)
     from utils.vendor_route_guard import ALWAYS, install_vendor_route_guard
     install_vendor_route_guard(app, (
         (("PUT",), r"^/api/pay-at-cafe/settings/(?P<vendor>\d+)$"),
