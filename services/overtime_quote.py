@@ -234,11 +234,13 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
         # charged three times it.
         gross = gross * multiplier
         hourly = hourly * multiplier
-    from services.extra_time_setting import charges_extra_time
+    from services.extra_time_setting import can_round_off, charges_extra_time, round_off_minutes
     charged = charges_extra_time(session, vendor_id)
     if not charged:
         # Cafe setting "Charge extra time: No": the time is shown, never billed.
         gross, hourly, source = 0.0, 0.0, "slot_rate"
+    amount = max(0.0, round(gross - recorded, 2))
+    round_off_limit = round_off_minutes(session, vendor_id) if charged else 0
     return {
         "booking_id": booking.id,
         "scheduled_end": end.isoformat(),
@@ -248,7 +250,7 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
         "rate_basis": RATE_BASIS,
         "gross_amount": gross,
         "already_recorded": round(recorded, 2),
-        "amount": max(0.0, round(gross - recorded, 2)),
+        "amount": amount,
         "pricing_source": source,
         "rate_card": epp_summary(card) if source == "rate_card" else None,
         "booked_minutes": round(booked_seconds / 60.0, 2),
@@ -258,6 +260,9 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
         # multiplier), so /extraBooking must not multiply it again.
         "amount_covers_squad": source == "rate_card" or multiplier > 1,
         "charge_extra_time": charged,
+        # Staff may choose not to charge a few extra minutes (/extraBooking round_off).
+        "round_off_limit_minutes": round_off_limit,
+        "can_round_off": amount > 0 and can_round_off(seconds, round_off_limit),
         "needs_end_time": charged and played_until is None and seconds > STALE_OVERTIME_SECONDS,
         "stale_after_seconds": STALE_OVERTIME_SECONDS,
         "server_time": now.isoformat(),

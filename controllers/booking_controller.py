@@ -8193,7 +8193,7 @@ def extra_booking():
                 ORDER BY b.id DESC LIMIT 1 FOR UPDATE OF b"""),
                 {'slot':slot_id,'game':game_id,'user':user_id,'day':booked_date}).scalar()
             primary_booking = Booking.query.filter_by(id=primary_id).populate_existing().first() if primary_id else None
-        kiosk_transfer = False
+        kiosk_transfer = round_off = False
         if primary_booking and reference_id:
             existing = Transaction.query.filter_by(booking_id=primary_booking.id,vendor_id=vendor_id,reference_id=reference_id,booking_type='extra').first()
             if existing:
@@ -8235,6 +8235,17 @@ def extra_booking():
             amount = float(priced['amount'])
             if amount <= 0:
                 return jsonify(success=True,message='No overtime to charge',overtime_quote=priced,booking_id=primary_booking.id),200
+            if data.get('round_off') is True:
+                # Cafe setting: staff may leave a few extra minutes uncharged. Recorded in
+                # full with the same discount, so it is never billed at the next check out.
+                if not priced['can_round_off']:
+                    return jsonify(success=False,code='round_off_not_allowed',overtime_quote=priced,
+                        message='This extra time is over your round off limit. Refresh the bill and try again.'
+                        if priced['round_off_limit_minutes'] else 'Round off is switched off at your cafe.'),409
+                round_off = True
+                mode_of_payment = payment_use_case = 'free'
+                settlement_status = 'completed'
+                credit_account = None
         elif amount <= 0:
             return jsonify(message='Missing required fields'),400
         else:
@@ -8269,7 +8280,7 @@ def extra_booking():
         # Frontend sends overtime amount at per-player rate.
         # For PC squad, apply to full squad so billing remains transparent and complete.
         original_amount = amount * effective_multiplier
-        discounted_amount = waive_off_amount
+        discounted_amount = original_amount if round_off else waive_off_amount
         final_amount = max(original_amount - discounted_amount, 0.0)
         app_fee_amount = resolve_app_fee_amount(
             final_amount,
@@ -8350,6 +8361,15 @@ def extra_booking():
             BookingService.insert_into_vendor_dashboard_table(transaction.id,console_number,commit=False)
         BookingService.insert_into_vendor_promo_table(transaction.id,console_number,commit=False)
         db.session.commit()
+
+        if round_off:
+            # Nothing to pay, so no "extra time" mail to the gamer.
+            from services.staff_activity import describe
+            describe('booking.time_rounded_off', booking_id=primary_booking.id,
+                     minutes=(priced['overtime_seconds'] + 30) // 60, amount=int(round(original_amount * 100)))
+            return jsonify(success=True, message='Extra time rounded off', booking_id=primary_booking.id,
+                           transaction_id=transaction.id, rounded_off_amount=round(float(original_amount), 2),
+                           financial_summary=compute_booking_financial_summary(primary_booking.id)), 201
 
         gamer_email = user.contact_info.email if user and user.contact_info else "no-reply@example.com"
 
