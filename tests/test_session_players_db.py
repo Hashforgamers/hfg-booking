@@ -572,3 +572,81 @@ def test_staff_can_round_off_extra_time_within_the_cafe_limit(env):
     assert (float(row[0]), float(row[1]), float(row[2]), row[3], row[4]) == (0, amount, amount, "completed", "free")
     env.db.session.rollback()
     assert due() == owed and quote()["amount"] <= amount / minutes + 1  # nothing to pay, and not billed again
+
+
+def test_breakdown_shows_each_players_times_and_price_of_an_extended_visit(env):
+    """Booking #1505: a group books an hour, extends it, and a friend then joins for the time left."""
+    bid = env.start(players=3, elapsed=50)
+    look = lambda b, **q: env.call("GET", f"/vendor/1/bookings/{b}/breakdown", **q)
+    longer = env.call("POST", f"/vendor/1/bookings/{bid}/extend", {"minutes": 30, "paymentType": "pay_at_cafe", "deskProfile": "level3", "deskPricingMode": "variants"})
+    [new] = longer.json["booking_ids"]
+    env.run("UPDATE vendor_1_dashboard SET book_status='current' WHERE book_id=:b", b=new); env.db.session.commit()
+    left = env.players(new, add=1).json["quote"]["options"]["remaining"]
+    assert env.add(new, names=("Abhay",), mode="remaining", expected=left["amount"]).status_code == 200
+    got = look(bid)
+    assert got.status_code == 200, got.json
+    visit = got.json["breakdown"]
+    assert visit == look(new).json["breakdown"] and visit["booking_ids"] == [bid, new] and visit["state"] == "playing"
+    assert [p["amount"] for p in visit["players"]] == [210, 210, 210, left["amount"]]
+    assert visit["total"] == visit["due"] == 630 + left["amount"] == sum(p["amount"] for p in visit["players"])
+    first, *_, abhay = visit["players"]
+    assert abhay["name"] == "Abhay" and abhay["joined_later"] and abhay["check_in"] > first["check_in"] and abhay["check_out"] is None
+    assert [(l["kind"], l["amount"]) for l in visit["lines"]] == [("play", 420), ("extended", 210), ("joined", left["amount"])]
+
+    # Ended: the same people leave at the time the desk ended it. The two halves of a split payment stay with who owed them.
+    paid = env.call("POST", f"/booking/{bid}/settle-pending", {"payments": [{"mode": "cash", "amount": 100}, {"mode": "upi", "amount": 320}]})
+    assert paid.status_code == 200, paid.json
+    stop = visit["players"][3]["check_in"] + ":00"
+    env.run("UPDATE vendor_1_dashboard SET book_status='completed'")
+    env.run("UPDATE bookings SET squad_details=CAST(jsonb_set(squad_details::jsonb,'{released_at}',to_jsonb(CAST(:s AS text))) AS json)", s=stop)
+    env.db.session.commit()
+    done = look(bid, **{"with": str(new)}).json["breakdown"]
+    assert done["state"] == "ended" and {p["check_out"] for p in done["players"]} == {stop[:16]}
+    assert [p["amount"] for p in done["players"]] == [210, 210, 210, left["amount"]] and done["due"] == 210 + left["amount"]
+    assert look(bid, headers={}).status_code == 401 and look(99999).status_code == 404
+
+
+def test_food_goes_to_the_player_it_was_ordered_for_or_is_shared(env):
+    bid = env.start(players=2, members=[{"name": "Abhay", "phone": "9876500000"}])
+    env.fill("extra_service_categories", id=1, vendor_id=1, name="Snacks", is_active=True)
+    env.fill("extra_service_menus", id=7, category_id=1, name="Maggi", price=60, is_active=True)
+    order = lambda **who: env.call("POST", f"/booking/{bid}/add-meals", {"settle_on_release": True, "meals": [{"menu_item_id": 7, "quantity": 1}], **who})
+    for who in ({"squad_member": {"member_position": 2}}, {"for_everyone": True}):
+        made = order(**who)
+        assert made.status_code == 200, made.json
+    look = lambda: env.call("GET", f"/vendor/1/bookings/{bid}/breakdown").json["breakdown"]
+    visit = look()
+    assert [(p["amount"], p["food"]) for p in visit["players"]] == [(170, 30), (230, 90)] and visit["total"] == 400
+    assert [(l["for_player"], l["positions"], l["amount"]) for l in visit["lines"] if l["kind"] == "food"] == [(True, [2], 60), (False, [1, 2], 60)]
+    assert [e["member_name"] for e in env.details(bid)["member_meal_ledger"]] == ["Abhay"]  # food for everyone is nobody's
+    # An older order has no transaction_id: it is found by its time and amount.
+    env.run("UPDATE bookings SET squad_details=CAST(squad_details::jsonb #- '{member_meal_ledger,0,transaction_id}' AS json) WHERE id=:b", b=bid)
+    env.db.session.commit()
+    assert sorted(p["food"] for p in look()["players"]) == [30, 90]
+    # Apps that name nobody still record it under the main person.
+    assert order().status_code == 200 and look()["players"][0]["food"] == 90
+
+
+def test_food_for_a_player_nobody_named_yet_is_not_put_on_the_main_person(env):
+    bid = env.start(players=2, members=[{"name": "Abhay", "phone": "9876500000"}])
+    assert env.add(bid, names=("Rahul",), expected=140, payment="upi").status_code == 200
+    env.run("DELETE FROM booking_squad_members WHERE booking_id=:b AND member_position=3", b=bid); env.db.session.commit()
+    env.fill("extra_service_categories", id=1, vendor_id=1, name="Snacks", is_active=True)
+    env.fill("extra_service_menus", id=7, category_id=1, name="Maggi", price=60, is_active=True)
+    made = env.call("POST", f"/booking/{bid}/add-meals", {"settle_on_release": True, "squad_member": {"member_position": 3}, "meals": [{"menu_item_id": 7, "quantity": 1}]})
+    assert made.status_code == 200, made.json
+    players = env.call("GET", f"/vendor/1/bookings/{bid}/breakdown").json["breakdown"]["players"]
+    # Rahul's play is already paid by UPI, so only the food is left to collect for that player.
+    assert [(p["amount"], p["due"]) for p in players] == [(140, 140), (140, 140), (200, 60)]
+
+
+def test_breakdown_shares_food_sold_with_the_slot_and_keeps_discounts_apart():
+    from datetime import datetime as dt
+    from services.visit_breakdown import build
+    row = lambda i, kind, amount, **k: {"id": i, "booking_id": 1, "booking_type": kind, "settlement_status": "pending", "amount": amount,
+                                        "total_with_tax": 0, "meals_amount": 0, "reference_id": None, "created_at": dt(2027, 1, 2), **k}
+    visit = build([{"id": 1, "start": dt(2027, 1, 2, 3), "end": dt(2027, 1, 2, 4), "details": {}}],
+                  [row(1, "pay_at_cafe", 250, meals_amount=50), row(2, "extra", 101), row(3, "settlement_waive_off", -20), row(4, "direct", 90, settlement_status="cancelled")],
+                  [{"position": 1, "name": "A"}, {"position": 2, "name": None}], "playing")
+    assert [p["amount"] for p in visit["players"]] == [175.5, 175.5] and visit["total"] == 331
+    assert [(l["kind"], l["amount"]) for l in visit["lines"]] == [("food", 50), ("play", 200), ("extra_time", 101), ("settlement_waive_off", -20)]
