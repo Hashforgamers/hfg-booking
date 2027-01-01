@@ -175,3 +175,22 @@ def test_parts_fit_the_bill():
     assert fit({"cash": 5000, "upi": 5000}, 11800, 10000) == {"cash": 5900, "upi": 5900}  # GST added on top
     with pytest.raises(PaymentError):
         fit({"cash": 5000}, 11800)
+
+
+def test_food_and_discounts_after_midnight_keep_the_day_played(desk):
+    """Until 5:30 AM here it is still yesterday in UTC; the bill must not split over two days."""
+    bid = desk.book(10, paid=300, use="cash")
+    played = desk.run("SELECT booked_date FROM transactions WHERE booking_id=:b", b=bid).scalar()
+    vendor = desk.run("SELECT vendor_id FROM transactions WHERE booking_id=:b", b=bid).scalar()
+    desk.run("INSERT INTO extra_service_categories(id,vendor_id,name,is_active) VALUES(901,:v,'Drinks',true)", v=vendor)
+    desk.run("INSERT INTO extra_service_menus(id,category_id,name,price,is_active,stock_unit,low_stock_threshold) VALUES(902,901,'Water',10,true,'units',5)")
+    desk.db.session.commit()
+    res = desk.client.post(f"/api/booking/{bid}/add-meals", headers=desk.headers(),
+                           json={"meals": [{"menu_item_id": 902, "quantity": 2}], "settle_on_release": True})
+    assert res.status_code == 200, res.json
+    done = desk.settle(bid, pay(cash=15), waive_off_amount=5, booking_types=["additional_meals"])
+    assert done.status_code == 200, done.json
+    days = desk.run("SELECT booking_type, booked_date FROM transactions WHERE booking_id=:b", b=bid).all()
+    desk.db.session.rollback()
+    assert {kind for kind, _ in days} == {"booking", "additional_meals", "settlement_waive_off"}
+    assert {day for _, day in days} == {played}
