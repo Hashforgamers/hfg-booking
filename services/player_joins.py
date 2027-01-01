@@ -1,4 +1,5 @@
-"""Reading squad_details["player_joins"] (written by services.session_players). No database access.
+"""Reading squad_details["player_joins"] (written by services.session_players) and
+["player_leaves"] (written by services.player_checkout). No database access.
 
 Each entry is one group of friends who joined a running session: the
 transactions they were charged with and the window ("from" - "until") those
@@ -32,3 +33,51 @@ def join_windows(details, charge_mode=None):
         if span[1] > span[0]:
             windows.update({int(t): span for t in join.get("transaction_ids") or []})
     return windows
+
+
+def leaves_of(details):
+    """Players who checked out before the session ended, and any who came back."""
+    leaves = details_of(details).get("player_leaves")
+    return [e for e in leaves if isinstance(e, dict) and e.get("position")] if isinstance(leaves, list) else []
+
+
+def gone(details):
+    """Positions checked out and not back."""
+    return {int(p) for p, e in {e["position"]: e for e in leaves_of(details)}.items() if not e.get("returned_at")}
+
+
+def everyone(details):
+    """Players who were ever in the session."""
+    details = details_of(details)
+    try:
+        return max(1, int(details.get("player_count") or details.get("playerCount") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def playing_count(details):
+    """Players in the session now: what extra time and extensions are charged for."""
+    return max(1, everyone(details) - len(gone(details)))
+
+
+def _at(value):
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def head_counts(details, start, end):
+    """[(until, players)] covering start..end: how many were playing in each part of it."""
+    spans = []
+    for leave in leaves_of(details):
+        out = _at(leave.get("billed_until") or leave.get("left_at"))
+        if out:
+            spans.append((out, _at(leave.get("returned_at"))))
+    cuts = sorted({t for span in spans for t in span if t and start < t < end} | {end})
+    total, parts, begin = everyone(details), [], start
+    for cut in cuts:
+        away = sum(1 for out, back in spans if out <= begin and (back is None or back > begin))
+        parts.append((cut, max(1, total - away)))
+        begin = cut
+    return parts

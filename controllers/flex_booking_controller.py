@@ -130,11 +130,9 @@ def previous_flex_booking(vendor_id, booking_id, start):
 def extension_players(vendor_id, game, booking_id):
     """How many play in the session being extended. PCs are extended one player at a time."""
     from controllers.booking_controller import _requires_multi_console_units
+    from services.player_joins import playing_count
     details = db.session.execute(text("SELECT squad_details FROM bookings WHERE id=:b"), {"b": int(booking_id)}).scalar()
-    try:
-        players = max(1, int((details or {}).get("player_count") or 1)) if isinstance(details, dict) else 1
-    except (TypeError, ValueError):
-        players = 1
+    players = playing_count(details)  # not those who checked out early
     return 1 if players > 1 and _requires_multi_console_units(game.game_name or "", vendor_id=vendor_id) else players
 
 

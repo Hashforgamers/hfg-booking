@@ -20,7 +20,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from sqlalchemy import text
 
 from db.extensions import db
-from services.player_joins import REMAINING, WHOLE, details_of, join_windows, joins_of
+from services.player_joins import REMAINING, WHOLE, details_of, gone, join_windows, joins_of
 
 CHARGE_MODES = (WHOLE, REMAINING)
 PAYMENTS = ("pay_at_cafe", "cash", "upi", "card", "monthly_credit")
@@ -167,10 +167,13 @@ def load(vendor_id, booking_id, lock=False):
     all_details = [details_of(d) for d in db.session.execute(
         text("SELECT squad_details FROM bookings WHERE id = ANY(:ids)"), {"ids": ids}).scalars()]
     game = db.session.get(AvailableGame, booking.game_id)
+    left = set().union(*(gone(d) for d in all_details)) if all_details else set()
+    count = max([player_count(d) for d in all_details] + [int(r["member_position"]) for r in member_rows(ids, booking.id)] + [1])
     return {"booking": booking, "game": game, "status": row["book_status"], "console_id": row["console_id"],
             "start": start, "end": end, "minutes": int(round(seconds / 60.0)), "ids": ids,
             "details": details_of(booking.squad_details), "all_details": all_details,
-            "count": max([player_count(d) for d in all_details] + [int(r["member_position"]) for r in member_rows(ids, booking.id)] + [1])}
+            # Everyone who ever played, who of them checked out early, and how many are playing now.
+            "count": count, "gone": left, "playing": max(1, count - len(left))}
 
 
 def member_rows(booking_ids, preferred=None):
@@ -231,7 +234,7 @@ def _limits(vendor_id, visit):
     if bc._requires_multi_console_units(name, vendor_id=vendor_id):
         return visit["count"], "Each player needs their own PC. Start a new session for the friend."
     most = bc._max_players_for_console(name, policy=bc._load_squad_pricing_policy(vendor_id), vendor_id=vendor_id)
-    return most, None if visit["count"] < most else f"This station takes up to {most} players."
+    return most, None if visit["playing"] < most else f"This station takes up to {most} players."
 
 
 def _charged_base(visit, vendor_id):
@@ -277,7 +280,7 @@ def _controller_part(vendor_id, visit, before, after, minutes):
 def price(vendor_id, visit, add, joined):
     """Both ways to charge `add` friends who joined at `joined`."""
     from controllers import booking_controller as bc
-    before, after, total = visit["count"], visit["count"] + add, visit["minutes"]
+    before, after, total = visit["playing"], visit["playing"] + add, visit["minutes"]
     minutes_left = min(total, remaining_minutes(visit["start"], visit["end"], joined))
     gross, rate, missing = Decimal(0), None, None
     cards, stored = _cards(vendor_id, visit)
@@ -349,7 +352,7 @@ def overview(vendor_id, booking_id, add=None, joined_at=None, now=None):
               "booked_start": _iso(visit["start"]), "booked_end": _iso(visit["end"]), "server_time": _iso(now),
               "joins": [_public_join(j) for d in visit["all_details"] for j in joins_of(d)], "quote": None}
     if add and blocked is None:
-        if visit["count"] + add > most:
+        if visit["playing"] + add > most:
             raise PlayersError(f"This station takes up to {most} players.", 409, "too_many_players", max_players=most)
         result["quote"] = price(vendor_id, visit, add, joined_moment(visit, joined_at, now))
     return result
@@ -461,7 +464,7 @@ def add_players(vendor_id, booking_id, data, actor, now=None):
     most, blocked = _limits(vendor_id, visit)
     if blocked:
         raise PlayersError(blocked, 409, "cannot_add")
-    if visit["count"] + len(friends) > most:
+    if visit["playing"] + len(friends) > most:
         raise PlayersError(f"This station takes up to {most} players.", 409, "too_many_players", max_players=most)
     joined = joined_moment(visit, data.get("joined_at"), now)
     quote = price(vendor_id, visit, len(friends), joined)
@@ -487,7 +490,7 @@ def add_players(vendor_id, booking_id, data, actor, now=None):
     if payment == "monthly_credit" and option["amount"]:
         _charge_credit(vendor_id, visit, actor, rows, option["amount"])
 
-    before, after = visit["count"], visit["count"] + len(friends)
+    before, after = visit["count"], visit["count"] + len(friends)  # places on the list, those who left included
     captain = captain_of(visit["booking"].user_id)
     if not any(int(r["member_position"]) == 1 for r in member_rows(visit["ids"], visit["booking"].id)):
         _save_member(visit["ids"], 1, captain.get("name") or "Captain", captain.get("phone"), visit["booking"].user_id)
