@@ -220,35 +220,55 @@ def test_extra_time_is_charged_by_default(hourly_models, monkeypatch):
     assert q["charge_extra_time"] is True and q["amount"] == 60
 
 
-# ---- friends sharing one console: extra time covers every player ------------------------
+# ---- every player pays extra time at the rate they booked -------------------------------
 
 AN_HOUR_OVER = datetime(2026, 11, 21, 22, 0)
 PER_PLAYER = [card("ps5", [rule(70, each=True)])]                       # Rs 70/h each
 GROUP = [card("ps5", [rule(60, players_high=1), rule(140, players_low=2)])]  # 2+ players: Rs 140/h
 
 
+def on_card(players=1, **details):
+    """A desk booking made with the "ps5" rate card."""
+    return booking(player_count=players, desk_pricing={"profile": "ps5"}, **details)
+
+
 @pytest.mark.parametrize("cards", [PER_PLAYER, GROUP], ids=["per player", "group price"])
 def test_two_players_on_one_console_pay_for_both(hourly_models, monkeypatch, cards):
     # The Rs 60/h slot price is one player's: it used to cap the pair's extra hour at Rs 60.
-    q = priced(monkeypatch, cards, AN_HOUR_OVER, b=booking(player_count=2, enabled=True))
+    q = priced(monkeypatch, cards, AN_HOUR_OVER, b=on_card(2))
     assert q["pricing_source"] == "rate_card" and q["amount"] == 140 and q["amount_covers_squad"]
+    assert q["amount_per_player"] == 70
 
 
-def test_group_extra_time_never_costs_more_than_its_booked_rate(hourly_models, monkeypatch):
+def test_one_player_pays_the_rate_they_booked(hourly_models, monkeypatch):
+    q = priced(monkeypatch, [card("ps5", [rule(90)])], AN_HOUR_OVER, b=on_card())
+    assert q["amount"] == 90 and q["amount_per_player"] == 90
+
+
+def test_pc_squad_pays_the_rate_it_booked(hourly_models, monkeypatch):
+    q = priced(monkeypatch, [card("ps5", [rule(90, each=True)])], AN_HOUR_OVER, b=on_card(3), multiplier=3)
+    assert q["amount"] == 270 and q["amount_covers_squad"] and q["amount_per_player"] == 90
+
+
+def test_extra_time_never_costs_more_than_the_booked_rate(hourly_models, monkeypatch):
     # 61+ minutes jumps to Rs 200/h: the extra hour stays at the booked Rs 140/h.
     cards = [card("ps5", [rule(140, 1, 60), rule(200, 61)])]
-    q = priced(monkeypatch, cards, AN_HOUR_OVER, b=booking(player_count=2))
-    assert q["pricing_source"] == "group_rate" and q["amount"] == 140 and q["amount_covers_squad"]
+    q = priced(monkeypatch, cards, AN_HOUR_OVER, b=on_card(2))
+    assert q["pricing_source"] == "booked_rate" and q["amount"] == 140 and q["amount_covers_squad"]
 
 
-def test_group_on_a_card_that_gives_free_extra_time_pays_its_booked_rate(hourly_models, monkeypatch):
-    q = priced(monkeypatch, [card("ps5", [rule(140, unit=0)])], AN_HOUR_OVER, b=booking(player_count=2))
-    assert q["pricing_source"] == "group_rate" and q["amount"] == 140
+def test_card_that_gives_free_extra_time_bills_the_booked_rate(hourly_models, monkeypatch):
+    q = priced(monkeypatch, [card("ps5", [rule(140, unit=0)])], AN_HOUR_OVER, b=on_card(2))
+    assert q["pricing_source"] == "booked_rate" and q["amount"] == 140
 
 
-def test_group_without_a_rate_card_pays_the_station_price(hourly_models, monkeypatch):
+def test_players_without_a_rate_card_each_pay_the_station_price(hourly_models, monkeypatch):
     q = priced(monkeypatch, [], AN_HOUR_OVER, b=booking(player_count=2))
-    assert q["pricing_source"] == "slot_rate" and q["amount"] == 60
+    assert q["pricing_source"] == "slot_rate" and q["amount"] == 120 and q["amount_covers_squad"]
+    assert q["rate_per_hour"] == 120 and q["amount_per_player"] == 60
+    # Not booked with this card: it can lower the price, never raise it.
+    dear, cheap = (priced(monkeypatch, [card("ps5", [rule(r, each=True)])], AN_HOUR_OVER, b=booking(player_count=2)) for r in (90, 40))
+    assert dear["amount"] == 120 and cheap["amount"] == 80
 
 
 def test_hourly_controllers_are_charged_for_extra_time(hourly_models, monkeypatch):
