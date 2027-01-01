@@ -22,7 +22,9 @@ LABELS={'confirmations':'Booking confirmation','reminders':'Session reminder','b
 def whatsapp_status(vendor_id):
     from services.whatsapp_automation import preferences,cafe_booking_url,cafe_public_name
     from services import whatsapp_catalog as catalog
-    rows = db.session.execute(text("""SELECT id,recipient,template,purpose,status,error,actor,created_at
+    from utils.demo_mode import is_demo_request
+    hide_numbers=is_demo_request()  # anyone can open the public demo, so it never shows a full number
+    rows = db.session.execute(text("""SELECT id,recipient,template,parameters,purpose,status,error,actor,created_at
         FROM whatsapp_outbox WHERE vendor_id=:v ORDER BY created_at DESC LIMIT 50"""),{'v':vendor_id}).mappings()
     balance=db.session.execute(text('SELECT credits FROM whatsapp_wallet WHERE vendor_id=:v'),{'v':vendor_id}).scalar() or 0
     ledger=db.session.execute(text('SELECT delta,reference,created_at FROM whatsapp_credit_ledger WHERE vendor_id=:v ORDER BY id DESC LIMIT 30'),{'v':vendor_id}).mappings().all()
@@ -41,6 +43,7 @@ def whatsapp_status(vendor_id):
         cafe_name=cafe,preferences=prefs,booking_url=url,booking_code=f'BOOK {vendor_id}',catalog=catalog_rows,stats=dict(stats),
         messages=[dict(id=str(r['id']),recipient='••••'+r['recipient'][-4:],template=r['template'],purpose=r['purpose'],
             label=LABELS.get(r['purpose'],r['template']),automatic=r['actor']=='automation',status=r['status'],error=r['error'],
+            phone=None if hide_numbers else '+'+r['recipient'],**catalog.sent_message(r['template'],r['parameters']),
             created_at=r['created_at'].isoformat()) for r in rows])
     response.headers['Cache-Control']='no-store'
     return response

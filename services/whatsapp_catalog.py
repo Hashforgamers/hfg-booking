@@ -388,6 +388,26 @@ def components(template, values):
     return out
 
 
+def sent_message(template, values):
+    """What a saved message said, for the cafe's activity list.
+
+    "text" is None for a template Hash did not write, because its wording is not kept here.
+    """
+    item, values = design(template), list(values or [])
+    if not item or len(values) != len(item['fields']):
+        return dict(text=None, customer=None, summary=None, button=None)
+    pairs = [(f, clean_value(f, v) or '-') for f, v in zip(item['fields'], values)]
+    shown = [v for f, v in pairs]
+    # One pass, so a note that happens to hold {{2}} is left as the cafe typed it.
+    body = re.sub(r'\{\{(\d+)\}\}', lambda m: shown[int(m.group(1)) - 1], item['body'])
+    labels = {'booking_id': 'Booking ID ', 'valid_until': 'Valid until ', 'due_date': 'Due '}
+    summary = ' · '.join(labels.get(f, '') + v for f, v in pairs
+                         if f not in ('cafe', 'customer', 'booking_path', 'booking_url') and v != '-')
+    customer = dict(pairs).get('customer')
+    return dict(text=body, customer=None if customer in (None, '-', 'Gamer') else customer,
+                summary=summary or None, button=item.get('button'))
+
+
 def clean_text(value, limit=300):
     """Meta rejects parameters with new lines, tabs or more than four spaces in a row."""
     value = re.sub(r'\s+', ' ', str(value or '')).strip()
