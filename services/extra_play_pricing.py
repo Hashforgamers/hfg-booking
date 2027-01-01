@@ -11,8 +11,8 @@ cheaper duration tiers, per-player and whole-group rules apply to the squad,
 and game-title overrides still win. Callers then cap the result at the old
 slot-rate price, so this pricing can only ever lower an overtime charge. A card
 that would make extra play free is not used: callers bill the slot rate.
-For a group sharing one console the cap is never below the rate the group paid
-for its booked time (group_price_at_booked_rate): the slot price is one player's.
+A booking made with a rate card is never capped below the rate it paid for its booked
+time (price_at_booked_rate), and every player counts: the slot price is one player's.
 """
 import math
 from decimal import Decimal, ROUND_HALF_UP
@@ -144,16 +144,17 @@ def best_extra_price(cards, booked_minutes, extra_minutes, players, paid_base=No
     return best
 
 
-def group_price_at_booked_rate(cards, booked_minutes, extra_minutes, players, paid_base=None):
-    """Extra minutes at the per-minute price a group sharing one console pays for its
-    booked time, or None (one player, or no card prices the booked time).
+def price_at_booked_rate(cards, booked_minutes, extra_minutes, players, paid_base=None):
+    """Extra minutes at the per-minute price everyone together pays for the booked time,
+    or None when no card prices the booked time.
 
-    The slot price is for one player, so it must not cap what a group pays."""
-    if int(players or 1) < 2 or not booked_minutes or booked_minutes <= 0 or extra_minutes <= 0:
+    `cards` must be the card the booking was made with. The slot price is one player's
+    on the plain station, so it must not cap what this booking pays."""
+    if not booked_minutes or booked_minutes <= 0 or extra_minutes <= 0:
         return None
     prices = []
     for card in cards:
-        base = card_quote(card["definition"], booked_minutes, players)
+        base = card_quote(card["definition"], booked_minutes, max(1, int(players or 1)))
         if base is None and paid_base is not None:
             base = Decimal(str(paid_base))
         if base is not None and base > 0:
