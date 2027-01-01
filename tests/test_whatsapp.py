@@ -869,3 +869,31 @@ def test_cafe_chooses_where_the_desk_switch_starts(wa):
     assert save(False).status_code==200 and start() is False
     prefs=wa.client.get('/api/vendor/1/whatsapp/preferences',headers=wa.headers).json
     assert prefs['confirmations'] is True and prefs['desk_confirmation_default'] is False
+
+
+def test_activity_shows_the_number_and_the_message(wa):
+    import jwt
+    from services.whatsapp_catalog import CATALOG
+    def save(template,values):
+        wa.db.session.execute(text("""INSERT INTO whatsapp_outbox(id,vendor_id,recipient,template,language,parameters,consent_note,actor,purpose)
+            VALUES(:id,1,'919876543210',:t,'en',CAST(:p AS jsonb),'test','automation','confirmations')"""),
+            dict(id=str(uuid.uuid4()),t=template,p=json.dumps(values)));wa.db.session.commit()
+    save(CATALOG['confirmation']['template'],['Cafe One','rahul','Sat, 2 Jan','7:30 PM','PC','10234','cafe-one-1'])
+    row=wa.client.get('/api/vendor/1/whatsapp',headers=wa.headers).json['messages'][0]
+    assert row['phone']=='+919876543210' and row['recipient']=='••••3210' and row['customer']=='Rahul'
+    assert row['summary']=='Sat, 2 Jan · 7:30 PM · PC · Booking ID 10234'
+    assert row['text'].startswith('✅ *Booking confirmed at Cafe One*') and 'Hi Rahul' in row['text'] and '{{' not in row['text']
+    assert row['button']=='View cafe & directions' and 'cafe-one-1' not in row['text']
+    demo={**wa.headers,'Authorization':'Bearer '+jwt.encode({'demo':True},'x'*32,algorithm='HS256')}
+    row=wa.client.get('/api/vendor/1/whatsapp',headers=demo).json['messages'][0]
+    assert row['phone'] is None and row['recipient']=='••••3210'
+
+
+def test_sent_message_handles_notes_and_unknown_templates():
+    sys.path.insert(0,str(ROOT))
+    from services.whatsapp_catalog import sent_message
+    row=sent_message('hash_visit_update_v2',['Cafe One','Gamer','We open at 5 {{1}}'])
+    assert 'We open at 5 {{1}}' in row['text'] and row['customer'] is None and row['summary']=='We open at 5 {{1}}'
+    assert sent_message('hfg_update',['Alex'])['text'] is None
+    assert sent_message('hash_visit_update_v2',['only one'])['text'] is None
+    assert sent_message('hash_visit_update_v2',None)['text'] is None
