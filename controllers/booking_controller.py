@@ -10443,7 +10443,8 @@ def add_meals_to_booking(booking_id):
 
         # Create additional transaction record for meal increment only.
         user = db.session.query(User).filter_by(id=booking.user_id).first()
-        booking_date = datetime.utcnow().date()
+        # The day played, like the booking's other charges: the UTC day is still yesterday until 5:30 AM here.
+        booked_date = resolve_booking_booked_date(booking)
         # A session billed with a cafe membership gets the plan's food % on food added later too.
         member_food_discount = 0.0
         booked_membership = (booking.squad_details or {}).get("membership") if isinstance(booking.squad_details, dict) else None
@@ -10466,7 +10467,7 @@ def add_meals_to_booking(booking_id):
             booking_id=booking_id,
             vendor_id=vendor_id,
             user_id=booking.user_id,
-            booked_date=booking_date,
+            booked_date=booked_date,
             booking_date=datetime.utcnow().date(),
             booking_time=datetime.utcnow().time(),
             user_name=user.name if user else "Unknown User",
@@ -10791,7 +10792,7 @@ def settle_pending_booking_transactions(booking_id):
                 booking_id=booking_id,
                 vendor_id=(pending_rows[0].vendor_id if pending_rows else None),
                 user_id=booking.user_id,
-                booked_date=datetime.utcnow().date(),
+                booked_date=resolve_booking_booked_date(booking),
                 booking_date=datetime.utcnow().date(),
                 booking_time=datetime.utcnow().time(),
                 user_name=(pending_rows[0].user_name if pending_rows else "Unknown User"),
