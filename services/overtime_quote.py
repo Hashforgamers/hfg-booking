@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 import pytz
 from sqlalchemy.sql import text
 
+from services.player_joins import everyone, head_counts, playing_count
+
 IST = pytz.timezone("Asia/Kolkata")
 
 # "slot": overtime costs the booked slot price per slot length (same rate as
@@ -122,20 +124,17 @@ def load_offers(session, vendor_id, game_id, start, end):
 
 
 def booking_players(booking):
-    details = booking.squad_details if isinstance(getattr(booking, "squad_details", None), dict) else {}
-    try:
-        return max(1, int(details.get("player_count") or details.get("playerCount") or 1))
-    except (TypeError, ValueError):
-        return 1
+    """Everyone still playing; a player who checked out early pays no extra time."""
+    return playing_count(getattr(booking, "squad_details", None))
 
 
-def rate_card_price(session, vendor_id, booking, console_id, booked_seconds, own_seconds, overtime_seconds):
+def rate_card_price(session, vendor_id, booking, console_id, booked_seconds, own_seconds, overtime_seconds, players=None):
     """(price_in_rupees, card, players, booked_rate_price) from the cafe's rate card, or
     (None, None, players, None). booked_rate_price: these minutes at the rate everyone
     together paid for the booked time (None when it was not booked with a card)."""
     from services import extra_play_pricing as epp
 
-    players = booking_players(booking)
+    players = players or booking_players(booking)
     details = booking.squad_details if isinstance(getattr(booking, "squad_details", None), dict) else {}
     desk = details.get("desk_pricing") if isinstance(details.get("desk_pricing"), dict) else {}
     mode, cards = load_rate_cards(session, vendor_id, booking.game_id)
@@ -148,6 +147,8 @@ def rate_card_price(session, vendor_id, booking, console_id, booked_seconds, own
     # What the booked part actually cost, for a fixed package the card cannot
     # quote by duration. Only known when this booking is the whole run.
     paid_base = desk.get("slot_base_amount") if abs(booked_seconds - own_seconds) < 1 else None
+    if paid_base and players < everyone(details):
+        paid_base = float(paid_base) * players / everyone(details)
     price, card = epp.best_extra_price(candidates, booked_seconds / 60.0, overtime_seconds / 60.0,
                                        players, paid_base)
     booked_with = [c for c in candidates if desk.get("profile") and c.get("profile") == desk["profile"]]
@@ -155,6 +156,66 @@ def rate_card_price(session, vendor_id, booking, console_id, booked_seconds, own
                                          players, paid_base)
     return (None if price is None else float(math.ceil(price))), card, players, (
         None if same_rate is None else float(math.ceil(same_rate)))
+
+
+def _price(session, vendor_id, booking, console_id, game, hourly, end, own_seconds, booked_seconds,
+           seconds, players, squad_multiplier, controllers_per_hour):
+    """(gross, per hour, source, card, multiplier) of the first `seconds` of extra time for `players`."""
+    offers = load_offers(session, vendor_id, booking.game_id, end, end + timedelta(seconds=seconds)) if seconds else []
+    if offers:
+        # An offer running during the extra time lowers it, the same lowest
+        # price rule slot bookings use (IST wall clock, offer must cover the
+        # minutes it discounts). Same whole-rupee round-up as before.
+        from services.pricing_math import interval_amount
+        slot_seconds = 3600 if (RATE_BASIS == "hour" or not own_seconds) else own_seconds
+        exact = interval_amount(game.single_slot_price, offers, end, end + timedelta(seconds=seconds), slot_seconds)
+        gross = float(math.ceil(exact)) if exact > 0 else 0.0
+        hourly = gross * 3600.0 / seconds
+    else:
+        gross = price_overtime(seconds, hourly)
+    multiplier = max(1, int(squad_multiplier or 1))
+    group = everyone(getattr(booking, "squad_details", None))
+    if players and players < group:
+        # Extra controllers are hired for the players who are still there.
+        controllers_per_hour = (controllers_per_hour or 0) * (players - 1) / (group - 1)
+    card_price, card, players, booked_price = rate_card_price(session, vendor_id, booking, console_id,
+                                                             booked_seconds, own_seconds, seconds, players)
+    # Every player pays for extra time. Booked with a rate card: at the rate they
+    # booked. Without one: the slot price each, unless the cafe prices the other
+    # players by the hour through their controllers (added below).
+    booked_rate = booked_price is not None and booked_price > gross * multiplier
+    if booked_rate:
+        gross, hourly, multiplier = booked_price, booked_price * 3600.0 / seconds, 1
+    elif booked_price is None and multiplier == 1 and not controllers_per_hour:
+        multiplier = players
+    # The rate card is used only when it is no dearer than the old slot-rate
+    # charge for the same play (gross x squad multiplier), or than the booking's
+    # own rate. Extra time never costs more per minute than that.
+    # A card never makes extra time free: a flat "whole session" price or a much
+    # cheaper long-session rate gives Rs 0, and the slot rate is billed instead.
+    source = "slot_rate"
+    card_is_free = card_price is not None and card_price <= 0 < gross * multiplier
+    if card_price is not None and not card_is_free and card_price <= gross * multiplier:
+        source = "rate_card"
+        gross = card_price
+        if seconds:
+            hourly = gross * 3600.0 / seconds
+    else:
+        # Price the whole squad here, like the rate card does. Earlier lines in
+        # `recorded` are whole-squad amounts, so subtracting them from a
+        # per-player gross under-charged the next check out (PC squad of 3 at
+        # Rs 60/h: 1h over with Rs 90 already billed came out as Rs 0, not
+        # Rs 90), and the desk showed the per-player figure while /extraBooking
+        # charged three times it.
+        gross = gross * multiplier
+        hourly = hourly * multiplier
+        if booked_rate:
+            source = "booked_rate"
+    if seconds and controllers_per_hour > 0:
+        controllers = float(math.ceil(round(controllers_per_hour * seconds / 3600.0, 4)))
+        gross += controllers
+        hourly += controllers_per_hour
+    return gross, hourly, source, card, multiplier
 
 
 def quote(session, vendor_id, booking, console_id=None, played_until=None, now=None, squad_multiplier=1,
@@ -203,60 +264,28 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
 
     # What earlier overtime lines billed for the whole squad, before any waiver
     # (a waived rupee must not be billed again at the next check out).
+    # Recorded on any part of this run: the desk may check out on another one of them.
+    run = sorted({int(r["book_id"]) for r in rows if _start <= _span(r["date"], r["start_time"], r["end_time"])[0] < end} | {booking.id})
     recorded = float(session.execute(text("""SELECT COALESCE(SUM(COALESCE(original_amount,base_amount,amount)),0)
-        FROM transactions WHERE booking_id=:bid AND booking_type='extra'
+        FROM transactions WHERE booking_id=ANY(:ids) AND booking_type='extra'
           AND COALESCE(settlement_status,'') NOT IN ('cancelled','canceled','refunded','reversed')"""),
-        {"bid": booking.id}).scalar() or 0)
-    offers = load_offers(session, vendor_id, booking.game_id, end, end + timedelta(seconds=seconds)) if seconds else []
-    if offers:
-        # An offer running during the extra time lowers it, the same lowest
-        # price rule slot bookings use (IST wall clock, offer must cover the
-        # minutes it discounts). Same whole-rupee round-up as before.
-        from services.pricing_math import interval_amount
-        slot_seconds = 3600 if (RATE_BASIS == "hour" or not own_seconds) else own_seconds
-        exact = interval_amount(game.single_slot_price, offers, end, end + timedelta(seconds=seconds), slot_seconds)
-        gross = float(math.ceil(exact)) if exact > 0 else 0.0
+        {"ids": run}).scalar() or 0)
+    parts = head_counts(getattr(booking, "squad_details", None), end, overtime_until) if seconds else []
+    price = lambda secs, n: _price(session, vendor_id, booking, console_id, game, hourly, end, own_seconds, booked_seconds,  # noqa: E731
+                                   secs, n, squad_multiplier, controllers_per_hour)
+    if len(parts) <= 1:
+        gross, hourly, source, card, multiplier = price(seconds, parts[0][1] if parts else None)
+    else:
+        # Someone checked out during the extra time: each part is charged for who was playing then.
+        gross = 0.0
+        begin = 0
+        for until, count in parts:
+            upto = max(0, int((until - end).total_seconds()))
+            whole, _, source, card, multiplier = price(upto, count)
+            gross += max(0.0, whole - (price(begin, count)[0] if begin else 0.0))
+            begin = upto
         hourly = gross * 3600.0 / seconds
-    else:
-        gross = price_overtime(seconds, hourly)
-    multiplier = max(1, int(squad_multiplier or 1))
-    card_price, card, players, booked_price = rate_card_price(session, vendor_id, booking, console_id,
-                                                             booked_seconds, own_seconds, seconds)
-    # Every player pays for extra time. Booked with a rate card: at the rate they
-    # booked. Without one: the slot price each, unless the cafe prices the other
-    # players by the hour through their controllers (added below).
-    booked_rate = booked_price is not None and booked_price > gross * multiplier
-    if booked_rate:
-        gross, hourly, multiplier = booked_price, booked_price * 3600.0 / seconds, 1
-    elif booked_price is None and multiplier == 1 and not controllers_per_hour:
-        multiplier = players
-    # The rate card is used only when it is no dearer than the old slot-rate
-    # charge for the same play (gross x squad multiplier), or than the booking's
-    # own rate. Extra time never costs more per minute than that.
-    # A card never makes extra time free: a flat "whole session" price or a much
-    # cheaper long-session rate gives Rs 0, and the slot rate is billed instead.
-    source = "slot_rate"
-    card_is_free = card_price is not None and card_price <= 0 < gross * multiplier
-    if card_price is not None and not card_is_free and card_price <= gross * multiplier:
-        source = "rate_card"
-        gross = card_price
-        if seconds:
-            hourly = gross * 3600.0 / seconds
-    else:
-        # Price the whole squad here, like the rate card does. Earlier lines in
-        # `recorded` are whole-squad amounts, so subtracting them from a
-        # per-player gross under-charged the next check out (PC squad of 3 at
-        # Rs 60/h: 1h over with Rs 90 already billed came out as Rs 0, not
-        # Rs 90), and the desk showed the per-player figure while /extraBooking
-        # charged three times it.
-        gross = gross * multiplier
-        hourly = hourly * multiplier
-        if booked_rate:
-            source = "booked_rate"
-    if seconds and controllers_per_hour > 0:
-        controllers = float(math.ceil(round(controllers_per_hour * seconds / 3600.0, 4)))
-        gross += controllers
-        hourly += controllers_per_hour
+    players = booking_players(booking)
     from services.extra_time_setting import can_round_off, charges_extra_time, round_off_minutes
     charged = charges_extra_time(session, vendor_id)
     if not charged:

@@ -75,6 +75,8 @@ def env(monkeypatch):
                                           blocking_start=lambda v, c, spans, skip: state.next_at),
         "services.session_players": _module("services.session_players", member_rows=lambda *a: [],
                                              copy_members=lambda *a: state.copied.append(a)),
+        "services.player_checkout": _module("services.player_checkout", gone_from=lambda b: set(),
+                                            copy_leaves=lambda *a: None),
         "models": _module("models", __path__=[]),
         "models.user": _module("models.user", User=object),
         "models.contactInfo": _module("models.contactInfo", ContactInfo=contact),

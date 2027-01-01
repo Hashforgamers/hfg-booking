@@ -650,3 +650,126 @@ def test_breakdown_shares_food_sold_with_the_slot_and_keeps_discounts_apart():
                   [{"position": 1, "name": "A"}, {"position": 2, "name": None}], "playing")
     assert [p["amount"] for p in visit["players"]] == [175.5, 175.5] and visit["total"] == 331
     assert [(l["kind"], l["amount"]) for l in visit["lines"]] == [("food", 50), ("play", 200), ("extra_time", 101), ("settlement_waive_off", -20)]
+
+
+# --------------------------------------------------- one or two players leave, the rest play on
+
+
+def _leaver(env):
+    def leave(bid, *places, **body):
+        quote = env.call("GET", f"/vendor/1/bookings/{bid}/players/checkout", players=",".join(map(str, places)),
+                         **{k: v for k, v in body.items() if k == "left_at"}, **({"round_off": 1} if body.get("round_off") else {}))
+        assert quote.status_code == 200, quote.json
+        total = quote.json["quote"]["total"]
+        if "mode" in body:
+            body["payments"] = [{"mode": body.pop("mode"), "amount": total}]
+        sent = {"players": list(places), "request_id": uuid.uuid4().hex, "expected_total": total, **body}
+        return env.call("POST", f"/vendor/1/bookings/{bid}/players/checkout", sent), total, sent
+    look = lambda bid: env.call("GET", f"/vendor/1/bookings/{bid}/breakdown").json["breakdown"]
+    return leave, look
+
+
+NAMED = [{"name": "Abhay", "phone": "9876500000"}, {"name": "Panav", "phone": "9876500001"}]
+
+
+def test_a_player_leaves_and_pays_their_own_part_while_the_others_play_on(env):
+    leave, look = _leaver(env)
+    bid = env.start(players=3, elapsed=20, members=NAMED)
+    made, total, sent = leave(bid, 2, mode="upi")
+    assert made.status_code == 200 and total == 140 and made.json["playing"] == 2, made.json
+    visit = look(bid)
+    main, abhay, panav = visit["players"]
+    assert visit["state"] == "playing" and visit["total"] == 420 and visit["due"] == 280
+    assert abhay["state"] == "ended" and abhay["left_early"] and abhay["check_out"] and (abhay["amount"], abhay["due"]) == (140, 0)
+    assert [(p["state"], p["amount"], p["due"]) for p in (main, panav)] == [("playing", 140, 140)] * 2
+    assert sorted((r["settlement_status"], r["amount"]) for r in env.money(bid)) == [("completed", 140), ("pending", 280)]
+    assert [(p["player"], p["mode"], p["amount"]) for p in env.details(bid)["player_payments"]] == [(2, "upi", 140)]
+    # The same click again takes nothing more, and someone who left can't leave twice.
+    again = env.call("POST", f"/vendor/1/bookings/{bid}/players/checkout", sent)
+    assert again.json["already_recorded"] and due(env, bid) == 280
+    assert env.call("POST", f"/vendor/1/bookings/{bid}/players/checkout", {**sent, "request_id": "x"}).json["code"] == "already_left"
+    # An extension and the food for everyone are only for those still there.
+    longer = env.call("POST", f"/vendor/1/bookings/{bid}/extend", {"minutes": 60, "paymentType": "pay_at_cafe", "deskProfile": "level3", "deskPricingMode": "variants"})
+    assert longer.status_code == 200, longer.json
+    [new] = longer.json["booking_ids"]
+    assert due(env, new) == 280
+    visit = look(bid)
+    assert [p["amount"] for p in visit["players"]] == [280, 140, 280] and [p["due"] for p in visit["players"]] == [280, 0, 280]
+    assert [p["name"] for p in env.players(new).json["players"]] == ["aakash sasanwar", "Abhay", "Panav"]
+    # A friend who joins now is priced as the third player, not the fourth.
+    assert env.players(new, add=1).json["quote"]["players_after"] == 3
+    joined = env.add(new, names=("Rahul",), expected=280)
+    assert joined.status_code == 200, joined.json
+    assert [p["amount"] for p in look(new)["players"]] == [280, 140, 280, 280]
+
+
+def test_a_friend_pays_for_the_player_who_leaves(env):
+    leave, look = _leaver(env)
+    bid = env.start(players=4, elapsed=20, members=NAMED)
+    made, total, _ = leave(bid, 2, paid_by=3)
+    assert made.status_code == 200 and made.json["collected"] == 0, made.json
+    visit = look(bid)
+    assert [p["due"] for p in visit["players"]] == [140, 0, 280, 140] and visit["due"] == 560 == due(env, bid)
+    assert visit["players"][1]["paid_by"] == 3 and visit["players"][2]["paying_for"] == [{"position": 2, "amount": 140}]
+    # That friend leaves too and pays for both, part cash and part UPI.
+    made, total, _ = leave(bid, 3, payments=[{"mode": "cash", "amount": 100, "player": 3}, {"mode": "upi", "amount": 180, "player": 3}])
+    assert made.status_code == 200 and total == 280, made.json
+    assert [p["due"] for p in look(bid)["players"]] == [140, 0, 0, 140] and due(env, bid) == 280
+    # Two can leave together, but the last ones end the session.
+    assert env.call("GET", f"/vendor/1/bookings/{bid}/players/checkout", players="1,4").json["code"] == "last_player"
+    # The rest is settled at the end as always.
+    done = env.call("POST", f"/booking/{bid}/settle-pending", {"payments": [{"mode": "cash", "amount": 280}]})
+    assert done.status_code == 200 and look(bid)["due"] == 0 and [p["due"] for p in look(bid)["players"]] == [0] * 4
+
+
+def test_someone_checked_out_by_mistake_can_be_brought_back(env):
+    leave, look = _leaver(env)
+    bid = env.start(players=3, elapsed=20, members=NAMED)
+    assert leave(bid, 2, paid_by=1)[0].status_code == 200
+    back = env.call("DELETE", f"/vendor/1/bookings/{bid}/players/2/checkout")
+    assert back.status_code == 200 and back.json["playing"] == 3, back.json
+    assert [(p["state"], p["due"]) for p in look(bid)["players"]] == [("playing", 140)] * 3
+    # Paid, back again, and only what comes after is theirs to pay.
+    assert leave(bid, 2, mode="cash")[0].status_code == 200
+    assert env.call("DELETE", f"/vendor/1/bookings/{bid}/players/2/checkout").status_code == 200
+    longer = env.call("POST", f"/vendor/1/bookings/{bid}/extend", {"minutes": 60, "paymentType": "pay_at_cafe", "deskProfile": "level3", "deskPricingMode": "variants"})
+    assert longer.status_code == 200 and [p["due"] for p in look(bid)["players"]] == [280, 140, 280]
+
+
+def test_extra_time_is_charged_for_who_was_playing_in_each_part_of_it(env):
+    from services import overtime_quote
+    from models.booking import Booking
+    leave, look = _leaver(env)
+    bid = env.start(players=3, elapsed=120, members=NAMED)  # an hour over
+    half = env.rows("SELECT date+start_time t FROM vendor_1_dashboard WHERE book_id=:b", b=bid)[0]["t"] + timedelta(minutes=90)
+    made, total, _ = leave(bid, 2, mode="card", left_at=half.isoformat())
+    assert made.status_code == 200 and total == 210, made.json  # the hour, and half an hour extra
+    assert [p["due"] for p in look(bid)["players"]] == [210, 0, 210]
+    over = overtime_quote.quote(env.db.session, 1, env.db.session.get(Booking, bid), STATION, played_until=half + timedelta(minutes=30))
+    env.db.session.rollback()
+    # 210 for three in the first half hour is on the bill; the second is for two.
+    assert (over["gross_amount"], over["already_recorded"], over["amount"], over["players"]) == (350, 210, 140, 2), over
+
+
+def test_an_uneven_share_is_paid_in_whole_rupees_and_the_bill_still_adds_up(env):
+    leave, look = _leaver(env)
+    bid = env.start(players=3, elapsed=10, members=NAMED)
+    env.run("UPDATE transactions SET amount=500,total_with_tax=500,base_amount=500 WHERE booking_id=:b", b=bid); env.db.session.commit()
+    made, total, _ = leave(bid, 3, mode="cash")
+    assert made.status_code == 200 and total == 167, made.json
+    visit = look(bid)
+    assert [p["due"] for p in visit["players"]] == [166.5, 166.5, 0] and visit["due"] == 333 == due(env, bid) and visit["total"] == 500
+
+
+def test_check_out_refusals_change_nothing(env):
+    bid = env.start(players=2, elapsed=10, members=NAMED[:1])
+    send = lambda b, **body: env.call("POST", f"/vendor/1/bookings/{b}/players/checkout", {"players": [2], "request_id": "r", "expected_total": 140, **body})
+    assert send(bid).json["code"] == "payment_required"
+    assert send(bid, expected_total=100, payments=[{"mode": "cash", "amount": 100}]).json["code"] == "price_changed"
+    assert send(bid, paid_by=2).json["code"] == "invalid_paid_by"
+    assert send(bid, payments=[{"mode": "cash", "amount": 90}]).status_code == 409
+    assert send(bid, payments=[{"mode": "monthly_credit", "amount": 140}]).status_code == 400
+    assert env.call("POST", f"/vendor/1/bookings/{bid}/players/checkout", {}, headers={}).status_code == 401
+    env.run("UPDATE cafe_staff_shifts SET closed_at=now()"); env.db.session.commit()
+    assert send(bid, payments=[{"mode": "cash", "amount": 140}]).status_code in (403, 409)
+    assert due(env, bid) == 280 and "player_leaves" not in env.details(bid)

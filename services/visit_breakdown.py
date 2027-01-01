@@ -9,13 +9,17 @@ changes a price. Play charges are shared equally by the players they were made f
 * food ordered for one player is theirs, any other food is shared the same way.
 
 Discounts and refunds are for the whole table and are listed apart.
+
+A player who checked out before the others (squad_details["player_leaves"], see
+services.player_checkout) is not charged for anything recorded after they left. What
+they paid is taken off their own share, and a share a friend took over is due from the friend.
 """
 from datetime import datetime, timedelta
 
 from sqlalchemy import text
 
 from db.extensions import db
-from services.player_joins import details_of, joins_of
+from services.player_joins import details_of, joins_of, leaves_of
 
 FOOD = {"additional_meals", "meals_only"}
 PLAY = {"direct", "booking", "pay_at_cafe", "squad", "private", "extra", "kiosk_extension", "extra_controller"}
@@ -91,8 +95,46 @@ def _joins(all_details):
     return sorted(found.values(), key=lambda j: str(j.get("recorded_at") or ""))
 
 
-def build(bookings, transactions, players, state, ended_at=None):
-    """Pure. bookings: [{id, start, end, details}] in order; players: session_players.player_slots()."""
+def _in_proportion(paise, needs):
+    """Share paise over {player: what they still need to pay}, to the last paisa."""
+    whole = sum(needs.values())
+    parts = {p: paise * need // whole for p, need in needs.items()}
+    spare = paise - sum(parts.values())
+    for place in sorted(needs, key=lambda p: -(paise * needs[p] % whole)):
+        if spare <= 0:
+            break
+        parts[place] += 1
+        spare -= 1
+    return parts
+
+
+def _leaves(all_details):
+    """Early check outs, oldest first. Every booking of the visit holds the same list."""
+    found = {}
+    for details in all_details:
+        for leave in leaves_of(details):
+            found[(leave.get("request_id"), leave["position"])] = leave
+    return sorted(found.values(), key=lambda e: str(e.get("recorded_at") or ""))
+
+
+def who_pays(leaves):
+    """{player who left: friend who pays their share}, following a friend who passed it on again."""
+    pays = {}
+    for leave in leaves:
+        pays[leave["position"]] = leave.get("paid_by")
+    out = {}
+    for place, friend in pays.items():
+        seen = {place}
+        while friend and pays.get(friend) and friend not in seen:
+            seen.add(friend)
+            friend = pays[friend]
+        if friend and friend != place:
+            out[place] = friend
+    return out
+
+
+def shares(bookings, transactions, players):
+    """Pure. Who owes what of every charge, in paise: what build() shows and a check out collects."""
     everyone = [p["position"] for p in players]
     joins = []
     for join in _joins([b["details"] for b in bookings]):
@@ -103,8 +145,15 @@ def build(bookings, transactions, players, state, ended_at=None):
             joins.append({"places": places, "ids": {int(t) for t in join.get("transaction_ids") or []},
                           "at": _moment(join.get("joined_at")), "recorded": _moment(join.get("recorded_at"))})
 
+    leaves = _leaves([b["details"] for b in bookings])
+    settled = {}  # {player: last charge that was settled for them when they, or the friend paying, checked out}
+    for leave in leaves:
+        for place in leave.get("settles") or []:
+            settled[place] = max(settled.get(place, 0), int(leave["through"]))
+
     def playing_at(row):
-        later = set()
+        later = {e["position"] for e in leaves if _root(row) > int(e["through"])
+                 and (not e.get("returned_at") or _root(row) <= int(e.get("returned_through") or 0))}
         for join in joins:
             came_later = (_root(row) < min(join["ids"]) if join["ids"] else
                           bool(join["recorded"] and row["created_at"] and row["created_at"] < join["recorded"]))
@@ -119,9 +168,14 @@ def build(bookings, transactions, players, state, ended_at=None):
     lines, total, due, unpaid = {}, 0, 0, False
 
     def line(key, paise, **fields):
-        one = lines.setdefault(key, {**fields, "paise": 0, "unpaid": 0})
+        one = lines.setdefault(key, {**fields, "paise": 0, "unpaid": 0, "rows": [], "done": {}})
         one["paise"] += paise
-        one["unpaid"] += paise if unpaid else 0
+        for place in fields.get("positions") or []:
+            if _root(row) <= settled.get(place, 0):
+                one["done"][place] = one["done"].get(place, 0) + paise
+        if unpaid:
+            one["unpaid"] += paise
+            one["rows"].append((row["id"], paise))
 
     for row in sorted(transactions, key=lambda r: (_root(r), r["id"])):
         kind, status = str(row["booking_type"] or "").lower(), str(row["settlement_status"] or "").lower()
@@ -164,9 +218,34 @@ def build(bookings, transactions, players, state, ended_at=None):
         for place, part in _equal(one["paise"], one.get("positions") or []).items():
             owed[place] += part
             ate[place] += part if one["kind"] == "food" else 0
-        for place, part in _equal(one["unpaid"], one.get("positions") or []).items():
+        people = one.get("positions") or []
+        mine = _equal(one["paise"], people)
+        needs = {p: max(0, mine[p] - _equal(one["done"].get(p, 0), people)[p]) for p in people}
+        # Money nobody is named for lowers what everyone still has to pay.
+        one["left"] = (_in_proportion(one["unpaid"], needs) if one["done"] and one["unpaid"] > 0 and sum(needs.values()) > 0
+                       else _equal(one["unpaid"], people))
+        for place, part in one["left"].items():
             left[place] += part
 
+    friends = {}
+    for place, friend in who_pays(leaves).items():
+        if friend in left and place in left and left[place] > 0:
+            friends.setdefault(friend, {})[place] = left[place]
+    for friend, covered in friends.items():
+        for place, paise in covered.items():
+            left[friend] += paise
+            left[place] = 0
+    return {"lines": list(lines.values()), "owed": owed, "ate": ate, "left": left, "total": total, "due": due,
+            "joins": joins, "leaves": leaves, "covering": friends}
+
+
+def build(bookings, transactions, players, state, ended_at=None):
+    """Pure. bookings: [{id, start, end, details}] in order; players: session_players.player_slots()."""
+    bill = shares(bookings, transactions, players)
+    owed, ate, left, joins = bill["owed"], bill["ate"], bill["left"], bill["joins"]
+    last = {e["position"]: e for e in bill["leaves"]}
+    out_early = {p: e for p, e in last.items() if not e.get("returned_at")}
+    pays = who_pays(bill["leaves"])
     came = {p: j["at"] for j in joins for p in j["places"] if j["at"]}
     gone = set()
     for booking in bookings:
@@ -176,6 +255,14 @@ def build(bookings, transactions, players, state, ended_at=None):
                 gone.add(seat.get("member_position"))
     start, booked_end = bookings[0]["start"], max(b["end"] for b in bookings)
     out = None if state != "ended" else max(ended_at or booked_end, start)
+
+    def left_early(place):
+        leave = out_early.get(place)
+        if not leave:
+            return {}
+        return {"state": "ended", "check_out": _clock(_moment(leave.get("left_at"))), "left_early": True,
+                "paid_by": pays.get(place)}
+
     return {
         "booking_ids": [b["id"] for b in bookings],
         "state": state,
@@ -185,10 +272,20 @@ def build(bookings, transactions, players, state, ended_at=None):
                      "joined_later": p["position"] in came,
                      "state": "ended" if state == "playing" and p["position"] in gone else state,
                      "amount": owed[p["position"]] / 100, "food": ate[p["position"]] / 100,
-                     "due": left[p["position"]] / 100} for p in players],
-        "lines": [{**{k: v for k, v in one.items() if k not in ("paise", "unpaid")}, "amount": one["paise"] / 100} for one in lines.values()],
-        "total": total / 100, "due": due / 100,
+                     "due": left[p["position"]] / 100,
+                     "paying_for": [{"position": place, "amount": paise / 100}
+                                    for place, paise in bill["covering"].get(p["position"], {}).items()],
+                     **left_early(p["position"])} for p in players],
+        "lines": [{**{k: v for k, v in one.items() if k not in ("paise", "unpaid", "rows", "done", "left")}, "amount": one["paise"] / 100}
+                  for one in bill["lines"]],
+        "total": bill["total"] / 100, "due": bill["due"] / 100,
     }
+
+
+def charges_of(vendor_id, ids):
+    return [dict(row) for row in db.session.execute(text("""SELECT id,booking_id,booking_type,settlement_status,mode_of_payment,
+            amount,total_with_tax,meals_amount,reference_id,created_at FROM transactions
+        WHERE booking_id = ANY(:ids) AND vendor_id=:v"""), {"ids": list(ids), "v": int(vendor_id)}).mappings()]
 
 
 def visit_breakdown(vendor_id, booking_id, with_ids=()):
@@ -243,7 +340,4 @@ def visit_breakdown(vendor_id, booking_id, with_ids=()):
         stops.append(_moment(stop) if stop else None)
     members = member_rows(ids, int(booking_id))
     players = player_slots(max(player_count(b["details"]) for b in bookings), members, captain_of(user_id))
-    money = db.session.execute(text("""SELECT id,booking_id,booking_type,settlement_status,amount,total_with_tax,meals_amount,
-            reference_id,created_at FROM transactions WHERE booking_id = ANY(:ids) AND vendor_id=:v"""),
-        {"ids": ids, "v": int(vendor_id)}).mappings().all()
-    return build(bookings, [dict(m) for m in money], players, state, max((s for s in stops if s), default=None))
+    return build(bookings, charges_of(vendor_id, ids), players, state, max((s for s in stops if s), default=None))

@@ -50,9 +50,11 @@ def carried_squad(vendor_id, booking_id, players):
     if players <= 1:
         return {"enabled": False, "playerCount": 1, "members": []}
     from services.desk_consoles import chain_ids
+    from services.player_checkout import gone_from
     from services.session_players import member_rows
+    left = gone_from(booking_id)
     rows = [r for r in member_rows(chain_ids(vendor_id, booking_id), booking_id)
-            if int(r["member_position"]) > 1 and r["name_snapshot"]]
+            if int(r["member_position"]) > 1 and r["name_snapshot"] and int(r["member_position"]) not in left]
     return {"enabled": True, "playerCount": players,
             "members": [{"name": r["name_snapshot"], "phone": r["phone_snapshot"] or ""} for r in rows]}
 
@@ -158,9 +160,11 @@ def extend_booking(vendor_id, booking_id):
         return jsonify(body), status
     # newBooking numbers the named players 2, 3...; keep the positions and names of this session,
     # so a player nobody named yet stays the same player.
+    from services.player_checkout import copy_leaves
     from services.session_players import copy_members
     for new_id in body.get("booking_ids") or []:
         copy_members(vendor_id, chain_ids(vendor_id, booking_id), int(booking_id), int(new_id))
+        copy_leaves(int(booking_id), int(new_id))
     db.session.commit()
     body["extension"] = {
         "extends_booking_id": int(booking_id),
