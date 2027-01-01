@@ -8093,6 +8093,27 @@ def _overtime_squad_multiplier(booking, vendor_id):
     return count if count > 1 and _requires_multi_console_units(name, vendor_id=vendor_id) else 1
 
 
+def _overtime_controllers_per_hour(booking, vendor_id):
+    """Hourly price of the extra controllers charged on this booking, when the cafe
+    charges controllers per hour. 0 when they are hired once per session, included
+    in the rate card, or not priced."""
+    details = booking.squad_details if isinstance(booking.squad_details, dict) else {}
+    try:
+        quantity = details.get("applied_extra_controller_qty")
+        if quantity is None and details.get("pricing_mode") == "controller_pricing" and not details.get("desk_pricing"):
+            # App bookings charge one controller per extra player without storing the count.
+            quantity = int(details.get("player_count") or 1) - 1
+        quantity = min(64, max(0, int(quantity or 0)))
+    except (TypeError, ValueError):
+        quantity = 0
+    if not quantity:
+        return 0.0
+    from services.controller_charge import PER_HOUR, charge_mode
+    if charge_mode(db.session, vendor_id, booking.game_id) != PER_HOUR:
+        return 0.0
+    return float(calculate_extra_controller_fare(int(vendor_id), booking.game_id, quantity, 60) or 0.0)
+
+
 @booking_blueprint.route('/booking/<int:booking_id>/overtime-quote', methods=['GET'])
 @require_vendor_permission("booking.manage")
 def booking_overtime_quote(booking_id):
@@ -8104,7 +8125,8 @@ def booking_overtime_quote(booking_id):
     try:
         result = overtime_quote(db.session, int(g.vendor_id), booking, console_id=request.args.get('console_id'),
                                 played_until=parse_played_until(request.args.get('played_until')),
-                                squad_multiplier=_overtime_squad_multiplier(booking, int(g.vendor_id)))
+                                squad_multiplier=_overtime_squad_multiplier(booking, int(g.vendor_id)),
+                                controllers_per_hour=_overtime_controllers_per_hour(booking, int(g.vendor_id)))
     except OvertimeError as exc:
         return jsonify(success=False,message=exc.message),exc.status
     response = jsonify(success=True,quote=result)
@@ -8226,7 +8248,8 @@ def extra_booking():
             try:
                 priced = overtime_quote(db.session, vendor_id, primary_booking, console_id=console_number,
                                         played_until=parse_played_until(data.get('played_until')),
-                                        squad_multiplier=_overtime_squad_multiplier(primary_booking, vendor_id))
+                                        squad_multiplier=_overtime_squad_multiplier(primary_booking, vendor_id),
+                                        controllers_per_hour=_overtime_controllers_per_hour(primary_booking, vendor_id))
             except OvertimeError as exc:
                 return jsonify(success=False,message=exc.message),exc.status
             if priced['needs_end_time'] and not data.get('confirm_full_overtime'):

@@ -218,3 +218,65 @@ def test_cafe_that_does_not_charge_extra_time(hourly_models, monkeypatch):
 def test_extra_time_is_charged_by_default(hourly_models, monkeypatch):
     q = priced(monkeypatch, [], datetime(2026, 11, 21, 22, 0))
     assert q["charge_extra_time"] is True and q["amount"] == 60
+
+
+# ---- friends sharing one console: extra time covers every player ------------------------
+
+AN_HOUR_OVER = datetime(2026, 11, 21, 22, 0)
+PER_PLAYER = [card("ps5", [rule(70, each=True)])]                       # Rs 70/h each
+GROUP = [card("ps5", [rule(60, players_high=1), rule(140, players_low=2)])]  # 2+ players: Rs 140/h
+
+
+@pytest.mark.parametrize("cards", [PER_PLAYER, GROUP], ids=["per player", "group price"])
+def test_two_players_on_one_console_pay_for_both(hourly_models, monkeypatch, cards):
+    # The Rs 60/h slot price is one player's: it used to cap the pair's extra hour at Rs 60.
+    q = priced(monkeypatch, cards, AN_HOUR_OVER, b=booking(player_count=2, enabled=True))
+    assert q["pricing_source"] == "rate_card" and q["amount"] == 140 and q["amount_covers_squad"]
+
+
+def test_group_extra_time_never_costs_more_than_its_booked_rate(hourly_models, monkeypatch):
+    # 61+ minutes jumps to Rs 200/h: the extra hour stays at the booked Rs 140/h.
+    cards = [card("ps5", [rule(140, 1, 60), rule(200, 61)])]
+    q = priced(monkeypatch, cards, AN_HOUR_OVER, b=booking(player_count=2))
+    assert q["pricing_source"] == "group_rate" and q["amount"] == 140 and q["amount_covers_squad"]
+
+
+def test_group_on_a_card_that_gives_free_extra_time_pays_its_booked_rate(hourly_models, monkeypatch):
+    q = priced(monkeypatch, [card("ps5", [rule(140, unit=0)])], AN_HOUR_OVER, b=booking(player_count=2))
+    assert q["pricing_source"] == "group_rate" and q["amount"] == 140
+
+
+def test_group_without_a_rate_card_pays_the_station_price(hourly_models, monkeypatch):
+    q = priced(monkeypatch, [], AN_HOUR_OVER, b=booking(player_count=2))
+    assert q["pricing_source"] == "slot_rate" and q["amount"] == 60
+
+
+def test_hourly_controllers_are_charged_for_extra_time(hourly_models, monkeypatch):
+    from services import extra_time_setting
+    monkeypatch.setattr(oq, "load_rate_cards", lambda *a: ("slot", []))
+    def over(minutes):
+        return oq.quote(fake_session(OWN, []), 41, booking(player_count=2), console_id=3, controllers_per_hour=40,
+                        now=datetime(2026, 11, 21, 21, minutes))
+    assert over(30)["amount"] == 50 and over(30)["rate_per_hour"] == 100  # Rs 30 play + Rs 20 controller
+    assert over(0)["amount"] == 0
+    monkeypatch.setattr(extra_time_setting, "charges_extra_time", lambda *a: False)
+    assert over(30)["amount"] == 0
+
+
+@pytest.mark.parametrize("mode,details,expected", [
+    ("per_hour", {"applied_extra_controller_qty": 1}, 40),
+    ("per_session", {"applied_extra_controller_qty": 1}, 0),
+    ("per_hour", {"applied_extra_controller_qty": 0, "player_count": 2, "pricing_mode": "controller_pricing"}, 0),
+    ("per_hour", {"player_count": 3, "pricing_mode": "controller_pricing"}, 80),
+    ("per_hour", None, 0),
+])
+def test_which_controllers_extra_time_charges(monkeypatch, mode, details, expected):
+    import ast
+    from pathlib import Path
+    from services import controller_charge
+    source = Path("controllers/booking_controller.py").read_text()
+    node = next(n for n in ast.parse(source).body if getattr(n, "name", "") == "_overtime_controllers_per_hour")
+    scope = dict(db=SimpleNamespace(session=None), calculate_extra_controller_fare=lambda v, g, qty, minutes: 40 * qty)
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "booking_controller", "exec"), scope)
+    monkeypatch.setattr(controller_charge, "charge_mode", lambda *a: mode)
+    assert scope["_overtime_controllers_per_hour"](SimpleNamespace(game_id=2, squad_details=details), 41) == expected

@@ -86,7 +86,7 @@ def _extra_booking_scope(monkeypatch, priced_quote, squad):
         User=MagicMock(),Slot=MagicMock(),AvailableGame=games,func=MagicMock(),g=SimpleNamespace(vendor_id=41),
         resolve_transaction_actor=lambda *a,**k:{'source_channel':'dashboard','staff_id':None,'staff_name':None,'staff_role':None},
         normalize_payment_use_case=lambda *a:'pending',resolve_settlement_status=lambda *a:'pending',
-        _overtime_squad_multiplier=lambda *a:3,_resolve_console_group=lambda *a,**k:'pc',
+        _overtime_squad_multiplier=lambda *a:3,_overtime_controllers_per_hour=lambda *a:0,_resolve_console_group=lambda *a,**k:'pc',
         _requires_multi_console_units=lambda *a,**k:True,resolve_app_fee_amount=lambda *a,**k:0,
         calculate_gst_breakdown=lambda v,a:dict(taxable_amount=a,gst_rate=0,cgst_amount=0,sgst_amount=0,igst_amount=0,total_with_tax=a),
         BookingService=MagicMock(),extra_booking_time_mail=MagicMock(),current_app=MagicMock(),
