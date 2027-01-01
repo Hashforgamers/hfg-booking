@@ -510,12 +510,63 @@ def test_extra_time_setting_is_saved_and_changes_the_desk_quote(env):
 
     url = "/vendor/1/extra-time/settings"
     before = env.call("GET", url).json
-    assert before["settings"] == {"charge_extra_time": True} and before["schema_ready"] is False
+    assert before["settings"] == {"charge_extra_time": True, "round_off_minutes": 0} and before["schema_ready"] is False
     assert env.call("PUT", url, {"charge_extra_time": False}).status_code == 503
     env.run((ROOT / "sql/20261228_extra_time_setting.sql").read_text()); env.db.session.commit()
     assert amount() > 0
     assert env.call("PUT", url, {"charge_extra_time": "no"}).status_code == 400
-    assert env.call("PUT", url, {"charge_extra_time": False}).json["settings"] == {"charge_extra_time": False}
-    assert env.call("GET", url).json["settings"] == {"charge_extra_time": False} and amount() == 0
+    assert env.call("PUT", url, {"charge_extra_time": False}).json["settings"]["charge_extra_time"] is False
+    assert env.call("GET", url).json["settings"]["charge_extra_time"] is False and amount() == 0
     env.call("PUT", url, {"charge_extra_time": True})
     assert amount() > 0
+
+
+def test_staff_can_round_off_extra_time_within_the_cafe_limit(env):
+    from services import overtime_quote
+    from models.booking import Booking
+    bid = env.start(elapsed=59)
+    env.run("UPDATE vendor_1_dashboard SET end_time=end_time-interval '5 minutes', start_time=start_time-interval '5 minutes' WHERE book_id=:b", b=bid)
+    env.db.session.commit()
+
+    def quote():
+        value = overtime_quote.quote(env.db.session, 1, env.db.session.get(Booking, bid), STATION)
+        env.db.session.rollback()
+        return value
+
+    url = "/vendor/1/extra-time/settings"
+    env.run((ROOT / "sql/20261228_extra_time_setting.sql").read_text()); env.db.session.commit()
+    assert quote()["can_round_off"] is False  # before the migration: off, and the quote still works
+    assert env.call("PUT", url, {"round_off_minutes": 5}).status_code == 503
+    for _ in range(2):  # safe to run twice
+        env.run((ROOT / "sql/20270101_extra_time_round_off.sql").read_text()); env.db.session.commit()
+    assert env.call("GET", url).json["settings"] == {"charge_extra_time": True, "round_off_minutes": 0}
+    for bad in (11, -1, "5", True, 2.5, None):
+        assert env.call("PUT", url, {"round_off_minutes": bad}).status_code == 400
+
+    priced = quote()
+    minutes, amount = (priced["overtime_seconds"] + 30) // 60, priced["amount"]
+    assert 2 <= minutes <= 9 and amount > 0 and priced["can_round_off"] is False
+    slot = env.one("SELECT slot_id FROM bookings WHERE id=:b", b=bid)
+    day = env.one("SELECT date FROM vendor_1_dashboard WHERE book_id=:b LIMIT 1", b=bid)
+    user = env.one("SELECT user_id FROM bookings WHERE id=:b", b=bid)
+    body = {"consoleNumber": STATION, "consoleType": "ps5", "date": str(day), "booking_id": bid, "slotId": slot, "userId": user,
+            "username": "aakash", "gameId": GAME, "vendorId": 1, "modeOfPayment": "pending", "round_off": True,
+            "played_until": priced["priced_until"], "reference_id": "settlement-round-off"}
+    extras = lambda: env.one("SELECT count(*) FROM transactions WHERE booking_id=:b AND booking_type='extra'", b=bid)
+
+    assert env.call("POST", "/extraBooking", body).status_code == 409 and extras() == 0  # switched off
+    env.call("PUT", url, {"round_off_minutes": minutes - 1})
+    assert env.call("POST", "/extraBooking", body).status_code == 409 and extras() == 0  # over the limit
+    assert env.call("PUT", url, {"round_off_minutes": minutes}).json["settings"] == {"charge_extra_time": True, "round_off_minutes": minutes}
+    env.call("PUT", url, {"charge_extra_time": True})
+    assert env.call("GET", url).json["settings"]["round_off_minutes"] == minutes  # one setting never resets the other
+    due = lambda: env.call("GET", f"/booking/{bid}/payment-summary").json["financial_summary"]["amount_due"]
+    owed = due()
+    done = env.call("POST", "/extraBooking", body)
+    assert done.status_code == 201 and done.json["rounded_off_amount"] == amount
+    assert env.call("POST", "/extraBooking", body).status_code == 200 and extras() == 1  # a retry records nothing new
+    row = env.run("""SELECT amount, original_amount, waive_off_amount, settlement_status, mode_of_payment FROM transactions
+        WHERE booking_id=:b AND booking_type='extra'""", b=bid).one()
+    assert (float(row[0]), float(row[1]), float(row[2]), row[3], row[4]) == (0, amount, amount, "completed", "free")
+    env.db.session.rollback()
+    assert due() == owed and quote()["amount"] <= amount / minutes + 1  # nothing to pay, and not billed again
