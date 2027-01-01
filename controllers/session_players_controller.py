@@ -2,6 +2,7 @@
 
 GET  /api/vendor/<v>/bookings/<b>/players[?add=2&joined_at=...]   players, and the price for `add` more
 POST /api/vendor/<v>/bookings/<b>/players                         add friends and record their charge
+GET  /api/vendor/<v>/bookings/<b>/breakdown[?with=12,13]          each player's times and price (services.visit_breakdown)
 PUT  /api/vendor/<v>/bookings/<b>/players/<position>              fill in or correct a name and phone
 """
 from flask import Blueprint, current_app, jsonify, request
@@ -40,6 +41,21 @@ def get_players(vendor_id, booking_id):
     result = session_players.overview(vendor_id, booking_id, add, request.args.get("joined_at"))
     db.session.rollback()  # read-only
     response = jsonify(success=True, **result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@session_players_blueprint.route("/vendor/<int:vendor_id>/bookings/<int:booking_id>/breakdown", methods=["GET"])
+@require_vendor_permission("booking.manage")
+def get_breakdown(vendor_id, booking_id):
+    """Other bookings of an ended visit are named in `with`; a running one finds its own."""
+    from services.visit_breakdown import visit_breakdown
+    others = [int(i) for i in request.args.get("with", "").split(",") if i.isdecimal() and len(i) < 10][:50]
+    result = visit_breakdown(vendor_id, booking_id, others)
+    db.session.rollback()  # read-only
+    if result is None:
+        raise PlayersError("Booking not found for this cafe.", 404, "not_found")
+    response = jsonify(success=True, breakdown=result)
     response.headers["Cache-Control"] = "no-store"
     return response
 

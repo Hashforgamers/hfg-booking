@@ -10247,7 +10247,9 @@ def add_meals_to_booking(booking_id):
         if not meals:
             return jsonify({"success": False, "message": "No meals provided"}), 400
 
-        squad_member = data.get("squad_member") if isinstance(data.get("squad_member"), dict) else None
+        # Food for the whole table belongs to nobody in particular (services.visit_breakdown shares it).
+        for_everyone = data.get("for_everyone") is True
+        squad_member = data.get("squad_member") if isinstance(data.get("squad_member"), dict) and not for_everyone else None
         squad_member_position = None
         squad_member_user_id = None
         squad_member_name = None
@@ -10285,7 +10287,7 @@ def add_meals_to_booking(booking_id):
             .all()
         )
 
-        if squad_member_rows:
+        if squad_member_rows and not for_everyone:
             resolved_member = None
             if squad_member_user_id is not None:
                 resolved_member = next(
@@ -10303,6 +10305,14 @@ def add_meals_to_booking(booking_id):
                     (row for row in squad_member_rows if str(row.name_snapshot or "").strip().lower() == normalized_name),
                     None,
                 )
+            from services.session_players import player_count
+            unnamed = bool(resolved_member is None and squad_member_position
+                           and 1 < squad_member_position <= player_count(booking.squad_details))
+            if unnamed:
+                # A player nobody named yet still gets their own food.
+                from types import SimpleNamespace
+                resolved_member = SimpleNamespace(member_position=squad_member_position, member_user_id=None,
+                                                  name_snapshot=f"Player {squad_member_position}")
             if resolved_member is None:
                 # Default to captain for squad bookings when the client omits or partially sends member info.
                 resolved_member = next((row for row in squad_member_rows if bool(row.is_captain)), None) or squad_member_rows[0]
@@ -10496,6 +10506,11 @@ def add_meals_to_booking(booking_id):
             reference_id=gamer_payment_id,
         )
         db.session.add(additional_transaction)
+        if squad_member:
+            # Ties the charge to the player it was for.
+            db.session.flush()
+            named = {**ledger_entry, "transaction_id": int(additional_transaction.id)}
+            booking.squad_details = {**booking.squad_details, "member_meal_ledger": ledger[:-1] + [named]}
         
         # Commit database changes first
         db.session.commit()
