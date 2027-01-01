@@ -313,6 +313,8 @@ def test_extra_time_and_extension_are_priced_for_everyone_playing(env):
     over = overtime_quote.quote(env.db.session, 1, env.db.session.get(Booking, bid), STATION)
     env.db.session.rollback()
     assert over["players"] == 4
+    # Rs 140/h each: the Rs 100/h station price is for one player and must not cap the group.
+    assert over["rate_per_hour"] == pytest.approx(560, abs=2), over
     sheet = env.call("POST", "/vendor/1/flex-booking/quote", {
         "gameId": GAME, "startAt": over["scheduled_end"] + "+05:30", "durationMinutes": 60, "extendsBookingId": bid, "players": 1,
         "deskProfile": "level3"})
