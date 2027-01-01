@@ -11,7 +11,7 @@ from sqlalchemy import text
 from controllers.whatsapp_payments import admin
 from db.extensions import db
 from services import admin_bookings as service
-from services import admin_refunds
+from services import admin_refunds, hash_offers
 from services.admin_bookings import AdminBookingError
 
 admin_bookings = Blueprint("admin_bookings", __name__)
@@ -108,6 +108,65 @@ def refund_sent(refund_id):
 def refund_reopen(refund_id):
     data, actor = _body()
     admin_refunds.reopen(refund_id, _line(data.get("reason"), 3, 200, "Say why this refund is pending again."), actor)
+    db.session.commit()
+    return jsonify(success=True)
+
+
+@admin_bookings.get("/admin/app-offers")
+@admin
+def app_offer_runs():
+    return jsonify(success=True, **hash_offers.overview())
+
+
+@admin_bookings.post("/admin/app-offers")
+@admin
+def create_app_offer_run():
+    """{"vendor_ids": [1, 2], "name": "...", "percent_off": 30, "starts_at": "...", "ends_at": "..."} (India time)."""
+    data, actor = _body()
+    result = hash_offers.create_run(data, actor)
+    db.session.commit()
+    return jsonify(success=True, **result), 201
+
+
+@admin_bookings.post("/admin/app-offers/<int:run_id>/end")
+@admin
+def end_app_offer_run(run_id):
+    """{} ends it at every cafe, {"vendor_id": 1} at one."""
+    data, actor = _body()
+    vendor_id = _int(data["vendor_id"], "Choose a cafe.") if data.get("vendor_id") is not None else None
+    ended = hash_offers.end_run(run_id, actor, vendor_id)
+    db.session.commit()
+    return jsonify(success=True, ended=ended)
+
+
+@admin_bookings.get("/admin/vouchers")
+@admin
+def vouchers():
+    return jsonify(success=True, **hash_offers.list_vouchers(
+        request.args.get("search"), request.args.get("state") or "all", request.args.get("page", 1, type=int) or 1))
+
+
+@admin_bookings.get("/admin/vouchers/gamers")
+@admin
+def voucher_gamers():
+    return jsonify(success=True, gamers=hash_offers.find_gamers(request.args.get("search")))
+
+
+@admin_bookings.post("/admin/vouchers")
+@admin
+def give_vouchers():
+    """{"user_ids": [5], "discount_percentage": 20, "reason": "Sorry for the wait"}"""
+    data, actor = _body()
+    given = hash_offers.give_vouchers(data, actor)
+    db.session.commit()
+    return jsonify(success=True, vouchers=given), 201
+
+
+@admin_bookings.post("/admin/vouchers/<int:voucher_id>/cancel")
+@admin
+def cancel_voucher(voucher_id):
+    _body()
+    hash_offers.cancel_voucher(voucher_id)
     db.session.commit()
     return jsonify(success=True)
 
