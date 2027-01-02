@@ -15,15 +15,16 @@ class CustomerSearchTests(unittest.TestCase):
         for sql in (
             'CREATE TABLE users (id INTEGER, name TEXT)',
             'CREATE TABLE contact_info (parent_id INTEGER, parent_type TEXT, phone TEXT, email TEXT)',
-            'CREATE TABLE transactions (id INTEGER, vendor_id INTEGER, user_id INTEGER)',
+            'CREATE TABLE transactions (id INTEGER, vendor_id INTEGER, user_id INTEGER, booking_id INTEGER)',
+            'CREATE TABLE booking_squad_members (booking_id INTEGER, member_user_id INTEGER)',
             'CREATE TABLE monthly_credit_accounts (id INTEGER, vendor_id INTEGER, user_id INTEGER, '
             'customer_name TEXT, phone_number TEXT, whatsapp_number TEXT, email TEXT)',
             "INSERT INTO users VALUES (1, 'Old Customer'), (2, 'Recent Customer'), (3, 'Other Cafe'), (4, 'Old_Customer')",
             "INSERT INTO contact_info VALUES (1, 'user', '8989785456', 'old@example.com'), (2, 'user', '1234567890', NULL)",
-            'INSERT INTO transactions VALUES (1, 7, 1), (2, 8, 3), (3, 7, 4)',
+            'INSERT INTO transactions (id, vendor_id, user_id) VALUES (1, 7, 1), (2, 8, 3), (3, 7, 4)',
         ):
             self.db.execute(text(sql))
-        self.db.execute(text('INSERT INTO transactions VALUES (:id, 7, 2)'), [{'id': i} for i in range(10, 1010)])
+        self.db.execute(text('INSERT INTO transactions (id, vendor_id, user_id) VALUES (:id, 7, 2)'), [{'id': i} for i in range(10, 1010)])
 
     def _add_credit_gamer(self):
         # A gamer the cafe opened a credit account for before their first booking.
@@ -47,6 +48,17 @@ class CustomerSearchTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, 'Old_', 'name', 8)], [4])
         self.assertEqual(len(search_booked_customers(self.db, 7, '', 'name', 1)), 1)
 
+    def test_friend_on_someone_elses_booking_is_found(self):
+        # Customer 1 paid for booking 50; the friend has no transaction of their own.
+        self.db.execute(text("INSERT INTO users VALUES (7818, 'Sanskaar Sr')"))
+        self.db.execute(text("INSERT INTO contact_info VALUES (7818, 'user', '9800000001', NULL)"))
+        self.db.execute(text('INSERT INTO transactions VALUES (50, 7, 1, 50), (51, 7, 1, 50)'))
+        self.db.execute(text('INSERT INTO booking_squad_members VALUES (50, 1), (50, 7818)'))
+        for field, query in [('all', 'Sans'), ('name', 'sr'), ('phone', '98000')]:
+            self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, query, field, 8)], [7818], (field, query))
+        self.assertEqual(search_booked_customers(self.db, 8, 'Sans', 'all', 8), [])
+        self.assertTrue(cafe_gamers.is_cafe_gamer(self.db, 7, 7818))
+        self.assertFalse(cafe_gamers.is_cafe_gamer(self.db, 8, 7818))
 
     def test_credit_account_gamer_without_bookings_is_found(self):
         self._add_credit_gamer()
@@ -73,7 +85,7 @@ class CustomerSearchTests(unittest.TestCase):
     def test_surname_and_number_saved_with_country_code(self):
         self.db.execute(text("INSERT INTO users VALUES (6000, 'Arun Sharma')"))
         self.db.execute(text("INSERT INTO contact_info VALUES (6000, 'user', '+919811122233', NULL)"))
-        self.db.execute(text('INSERT INTO transactions VALUES (6000, 7, 6000)'))
+        self.db.execute(text('INSERT INTO transactions (id, vendor_id, user_id) VALUES (6000, 7, 6000)'))
         for field, query in [('name', 'sharma'), ('all', 'Sharma'), ('phone', '98111'), ('all', '98111'), ('phone', '+9198111')]:
             self.assertEqual([r['id'] for r in search_booked_customers(self.db, 7, query, field, 8)], [6000], (field, query))
         self.assertEqual(search_booked_customers(self.db, 7, 'harma', 'name', 8), [])
@@ -84,7 +96,7 @@ class CustomerSearchTests(unittest.TestCase):
         self.db.execute(text("INSERT INTO contact_info VALUES (7500, 'user', NULL, NULL), (7639, 'user', 'nophone-ab', "
                              "'noemail_ab@hash.local'), (7641, 'user', NULL, NULL), (7642, 'user', '9876501234', NULL), "
                              "(7700, 'user', NULL, NULL)"))
-        self.db.execute(text('INSERT INTO transactions VALUES (1, 7, 7500), (2, 7, 7639), (3, 7, 7641), (4, 7, 7642), (5, 8, 7700)'))
+        self.db.execute(text('INSERT INTO transactions (id, vendor_id, user_id) VALUES (1, 7, 7500), (2, 7, 7639), (3, 7, 7641), (4, 7, 7642), (5, 8, 7700)'))
 
     def test_a_walkin_known_only_by_name_is_shown_once(self):
         self._add_walkins()

@@ -6,9 +6,9 @@ from services.walkin_gamers import one_per_name
 
 
 def search_booked_customers(session, vendor_id, query, field, limit):
-    """Find this cafe's customers: anyone who has booked here, plus anyone
-    the cafe has opened a gamer credit account for or saved at the desk (they may not
-    have booked yet).
+    """Find this cafe's customers: anyone who has booked here or played on a friend's
+    booking (only the payer has the transaction), plus anyone the cafe has opened a gamer
+    credit account for or saved at the desk (they may not have booked yet).
     """
     limit = max(1, min(int(limit), 25))
     saved = saved_gamers_ready(session)
@@ -73,6 +73,11 @@ def search_booked_customers(session, vendor_id, query, field, limit):
             EXISTS (
                 SELECT 1 FROM transactions t
                 WHERE t.vendor_id = :vendor_id AND t.user_id = u.id
+            )
+            OR EXISTS (
+                SELECT 1 FROM booking_squad_members s
+                JOIN transactions st ON st.booking_id = s.booking_id
+                WHERE st.vendor_id = :vendor_id AND s.member_user_id = u.id
             )
             OR EXISTS (
                 SELECT 1 FROM monthly_credit_accounts ma

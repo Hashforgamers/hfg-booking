@@ -21,6 +21,7 @@ CREATE TABLE vendors(id integer primary key, cafe_name text);
 CREATE TABLE contact_info(id serial primary key, phone text, parent_id integer, parent_type text);
 CREATE TABLE monthly_credit_accounts(id serial primary key, vendor_id integer, user_id integer);
 CREATE TABLE cafe_member_profiles(vendor_id integer, user_id integer);
+CREATE TABLE booking_squad_members(booking_id integer, member_user_id integer);
 INSERT INTO cafe_member_profiles VALUES (1,8),(2,9);
 CREATE TABLE vendor_tax_profiles(id serial primary key, vendor_id integer, gst_registered boolean, gst_enabled boolean,
  gst_rate float, tax_inclusive boolean, state_code text, place_of_supply_state_code text);
