@@ -744,11 +744,12 @@ def test_extra_time_is_charged_for_who_was_playing_in_each_part_of_it(env):
     half = env.rows("SELECT date+start_time t FROM vendor_1_dashboard WHERE book_id=:b", b=bid)[0]["t"] + timedelta(minutes=90)
     made, total, _ = leave(bid, 2, mode="card", left_at=half.isoformat())
     assert made.status_code == 200 and total == 210, made.json  # the hour, and half an hour extra
-    assert [p["due"] for p in look(bid)["players"]] == [210, 0, 210]
+    assert [p["due"] for p in look(bid)["players"]] == [140, 0, 140]  # their own extra time is still running
     over = overtime_quote.quote(env.db.session, 1, env.db.session.get(Booking, bid), STATION, played_until=half + timedelta(minutes=30))
     env.db.session.rollback()
-    # 210 for three in the first half hour is on the bill; the second is for two.
-    assert (over["gross_amount"], over["already_recorded"], over["amount"], over["players"]) == (350, 210, 140, 2), over
+    # Half an hour for three and half an hour for two, less what the one who left paid.
+    assert (over["gross_amount"], over["already_recorded"], over["amount"], over["players"]) == (350, 70, 280, 2), over
+    assert over["by_player"] == [{"position": 1, "amount": 140}, {"position": 3, "amount": 140}]
 
 
 def test_an_uneven_share_is_paid_in_whole_rupees_and_the_bill_still_adds_up(env):
@@ -792,3 +793,75 @@ def test_running_extra_time_shows_each_playing_players_part(env):
     visit = look(bid)
     assert visit["players"][1]["extra"] == 0 and 70 <= visit["extra_now"]["amount"] <= 76
     assert visit["players"][0]["extra"] == pytest.approx(visit["players"][2]["extra"], abs=0.01) == visit["extra_now"]["amount"] / 2
+
+
+def _end(env, bid, at, left=None):
+    """End session as the desk does it: the quote, then the charge. Returns the quote."""
+    row = env.rows("SELECT b.slot_id,b.game_id,b.user_id FROM bookings b WHERE b.id=:b", b=bid)[0]
+    times = {"left": ",".join(f"{p}@{t.isoformat()}" for p, t in left.items())} if left else {}
+    quote = env.call("GET", f"/booking/{bid}/overtime-quote", console_id=STATION, played_until=at.isoformat(), **times)
+    assert quote.status_code == 200, quote.json
+    made = env.call("POST", "/extraBooking", {"consoleNumber": STATION, "consoleType": "PS5", "date": "2027-01-02", "slotId": row["slot_id"],
+        "userId": row["user_id"], "username": "x", "gameId": row["game_id"], "modeOfPayment": "pending", "vendorId": 1, "booking_id": bid,
+        "reference_id": uuid.uuid4().hex, "played_until": at.isoformat(),
+        **({"left": [{"player": p, "left_at": t.isoformat()} for p, t in left.items()]} if left else {})})
+    assert made.status_code in (200, 201), made.json
+    return quote.json["quote"]
+
+
+@pytest.mark.parametrize("way", ["abhay_first", "panav_first", "nobody_first", "abhay_pays_later", "only_panav_first"])
+def test_every_order_of_checking_out_gives_each_player_the_same_amount(env, way):
+    """One hour booked, 36 minutes over. Abhay left at the booked end, Panav 12 minutes later, two stayed."""
+    leave, look = _leaver(env)
+    bid = env.start(players=4, elapsed=100, members=NAMED)
+    booked_end = env.rows("SELECT date+end_time t FROM vendor_1_dashboard WHERE book_id=:b", b=bid)[0]["t"]
+    abhay, panav, at = booked_end, booked_end + timedelta(minutes=12), booked_end + timedelta(minutes=36)
+    if way == "abhay_first":
+        assert leave(bid, 2, mode="cash", left_at=abhay.isoformat())[1] == 140
+        assert leave(bid, 3, mode="upi", left_at=panav.isoformat())[1] == 168
+        quote = _end(env, bid, at)
+    elif way == "panav_first":
+        assert leave(bid, 3, mode="upi", left_at=panav.isoformat())[1] == 168
+        assert leave(bid, 2, mode="cash", left_at=abhay.isoformat())[1] == 140
+        quote = _end(env, bid, at)
+    elif way == "nobody_first":
+        quote = _end(env, bid, at, {2: abhay, 3: panav})
+        assert quote["amount"] == 196 and [p["amount"] for p in quote["by_player"]] == [84, 0, 28, 84]
+        [extra] = [line for line in look(bid)["lines"] if line["kind"] == "extra_time"]
+        assert extra["amount"] == 196 and [(p["position"], p["amount"]) for p in extra["parts"]] == [(1, 84), (3, 28), (4, 84)]
+    elif way == "abhay_pays_later":
+        made, total, _ = leave(bid, 2, pay_later=True, left_at=abhay.isoformat())
+        assert made.status_code == 200 and made.json["collected"] == 0, made.json
+        assert [p["due"] for p in look(bid)["players"]] == [140] * 4
+        quote = _end(env, bid, at, {3: panav})
+    else:
+        assert leave(bid, 3, paid_by=1, left_at=panav.isoformat())[1] == 168
+        quote = _end(env, bid, at, {2: abhay})
+    visit = look(bid)
+    assert [p["amount"] for p in visit["players"]] == [224, 140, 168, 224], visit
+    assert visit["total"] == 756 and visit["due"] == sum(p["due"] for p in visit["players"]) == due(env, bid)
+    assert [p["check_out"][-5:] for p in visit["players"] if p.get("left_early")] == [t.isoformat()[11:16] for t in (abhay, panav)]
+    # Nothing more to charge, whoever asks again.
+    assert _end(env, bid, at)["amount"] == 0
+    if visit["due"]:
+        paid = env.call("POST", f"/booking/{bid}/settle-pending", {"payments": [{"mode": "cash", "amount": visit["due"]}]})
+        assert paid.status_code == 200, paid.json
+    assert [p["amount"] for p in look(bid)["players"]] == [224, 140, 168, 224] and look(bid)["due"] == 0
+
+
+def test_extra_time_paid_on_leaving_is_not_charged_again_when_the_rest_extend(env):
+    leave, look = _leaver(env)
+    bid = env.start(players=3, elapsed=80, members=NAMED)
+    booked_end = env.rows("SELECT date+end_time t FROM vendor_1_dashboard WHERE book_id=:b", b=bid)[0]["t"]
+    assert leave(bid, 2, mode="cash", left_at=(booked_end + timedelta(minutes=15)).isoformat())[1] == 175
+    longer = env.call("POST", f"/vendor/1/bookings/{bid}/extend", {"minutes": 60, "paymentType": "pay_at_cafe", "deskProfile": "level3", "deskPricingMode": "variants"})
+    assert longer.status_code == 200, longer.json
+    # The extension covers those minutes for the two who stay; what Abhay paid stays.
+    assert [(p["amount"], p["due"]) for p in look(bid)["players"]] == [(280, 280), (175, 0), (280, 280)]
+
+
+def test_someone_has_to_play_until_the_end(env):
+    bid = env.start(players=2, elapsed=90, members=NAMED[:1])
+    at = env.rows("SELECT date+end_time t FROM vendor_1_dashboard WHERE book_id=:b", b=bid)[0]["t"].isoformat()
+    assert env.call("GET", f"/booking/{bid}/overtime-quote", left=f"1@{at},2@{at}").status_code == 400
+    assert env.call("GET", f"/booking/{bid}/overtime-quote", left="2@soon").status_code == 400

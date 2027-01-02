@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 import pytz
 from sqlalchemy.sql import text
 
-from services.player_joins import everyone, head_counts, playing_count
+from services.player_joins import everyone, extra_shares, gone, playing_count, present
 
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -219,12 +219,14 @@ def _price(session, vendor_id, booking, console_id, game, hourly, end, own_secon
 
 
 def quote(session, vendor_id, booking, console_id=None, played_until=None, now=None, squad_multiplier=1,
-          controllers_per_hour=0):
+          controllers_per_hour=0, left=None):
     """squad_multiplier: how many times the desk multiplies a slot-rate amount
     for this squad (PC squads pay per player). A rate-card amount already
     covers the whole squad, so the desk must not multiply it again.
     controllers_per_hour: what the squad's extra controllers cost per hour when the
-    cafe charges them by the hour (0 when they are hired once per session)."""
+    cafe charges them by the hour (0 when they are hired once per session).
+    left: {position: moment} of players who stopped before the others; each player is
+    charged for the extra minutes they stayed, whenever staff record it."""
     from models.availableGame import AvailableGame
     from models.slot import Slot
 
@@ -262,35 +264,56 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
         overtime_until = max(end, played_until)
     seconds = max(0, int((overtime_until - end).total_seconds()))
 
+    details = getattr(booking, "squad_details", None)
+    playing = [p for p in range(1, everyone(details) + 1) if p not in gone(details)] or [1]
+    left = {p: min(at, overtime_until) for p, at in (left or {}).items() if p in playing}
+    if left and len(left) >= len(playing):
+        raise OvertimeError("Somebody has to play until the end. Change when play ended instead.")
+
     # What earlier overtime lines billed for the whole squad, before any waiver
     # (a waived rupee must not be billed again at the next check out).
     # Recorded on any part of this run: the desk may check out on another one of them.
     run = sorted({int(r["book_id"]) for r in rows if _start <= _span(r["date"], r["start_time"], r["end_time"])[0] < end} | {booking.id})
+    # Extra time a player paid on leaving, before the session was extended over those minutes, is not part of this.
+    whose = extra_shares(details)
+    before = [t for t, one in whose.items() if one["until"] and one["until"] <= end]
+    whose = {t: one for t, one in whose.items() if t not in before}
     recorded = float(session.execute(text("""SELECT COALESCE(SUM(COALESCE(original_amount,base_amount,amount)),0)
         FROM transactions WHERE booking_id=ANY(:ids) AND booking_type='extra'
+          AND NOT (id = ANY(CAST(:before AS integer[])))
           AND COALESCE(settlement_status,'') NOT IN ('cancelled','canceled','refunded','reversed')"""),
-        {"ids": run}).scalar() or 0)
-    parts = head_counts(getattr(booking, "squad_details", None), end, overtime_until) if seconds else []
+        {"ids": run, "before": before}).scalar() or 0)
+    parts = present(details, end, overtime_until, left) if seconds else []
+    each = {p: 0.0 for p in playing}  # what each player still in the session owes for the minutes they stayed
     price = lambda secs, n: _price(session, vendor_id, booking, console_id, game, hourly, end, own_seconds, booked_seconds,  # noqa: E731
                                    secs, n, squad_multiplier, controllers_per_hour)
     if len(parts) <= 1:
-        gross, hourly, source, card, multiplier = price(seconds, parts[0][1] if parts else None)
+        gross, hourly, source, card, multiplier = price(seconds, len(parts[0][1]) if parts else None)
+        for place in parts[0][1] if parts else []:
+            each[place] = each.get(place, 0.0) + gross / len(parts[0][1])
     else:
         # Someone checked out during the extra time: each part is charged for who was playing then.
         gross = 0.0
         begin = 0
-        for until, count in parts:
+        for until, places in parts:
+            count = len(places)
             upto = max(0, int((until - end).total_seconds()))
             whole, _, source, card, multiplier = price(upto, count)
-            gross += max(0.0, whole - (price(begin, count)[0] if begin else 0.0))
+            piece = max(0.0, whole - (price(begin, count)[0] if begin else 0.0))
+            gross += piece
+            for place in places:
+                each[place] = each.get(place, 0.0) + piece / count
             begin = upto
         hourly = gross * 3600.0 / seconds
-    players = booking_players(booking)
+    players = len(playing)
+    shared = max(0.0, recorded - sum(a for one in whose.values() for a in one["parts"].values())) / players
+    each = {p: max(0.0, each[p] - shared - sum(one["parts"].get(p, 0.0) for one in whose.values())) for p in playing}
     from services.extra_time_setting import can_round_off, charges_extra_time, round_off_minutes
     charged = charges_extra_time(session, vendor_id)
     if not charged:
         # Cafe setting "Charge extra time: No": the time is shown, never billed.
         gross, hourly, source = 0.0, 0.0, "slot_rate"
+        each = {p: 0.0 for p in playing}
     amount = max(0.0, round(gross - recorded, 2))
     round_off_limit = round_off_minutes(session, vendor_id) if charged else 0
     return {
@@ -307,8 +330,9 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
         "rate_card": epp_summary(card) if source == "rate_card" else None,
         "booked_minutes": round(booked_seconds / 60.0, 2),
         "players": players,
-        # Everyone plays until the end, so each player's extra time is an equal share.
+        # The same for everyone who plays until the end; by_player has each one's own.
         "amount_per_player": round(amount / players, 2),
+        "by_player": [{"position": p, "amount": round(a, 4)} for p, a in each.items()],
         "squad_multiplier": multiplier,
         # amount is the whole squad's price (rate card, or slot rate x squad
         # multiplier), so /extraBooking must not multiply it again.
@@ -321,6 +345,31 @@ def quote(session, vendor_id, booking, console_id=None, played_until=None, now=N
         "stale_after_seconds": STALE_OVERTIME_SECONDS,
         "server_time": now.isoformat(),
     }
+
+
+def player_parts(priced, paise=None):
+    """{position: paise} of the quoted amount (or of ``paise``, the same with tax), by the minutes each stayed."""
+    from services.visit_breakdown import _in_proportion
+    paise = int(round(priced["amount"] * 100)) if paise is None else paise
+    weights = {one["position"]: int(round(one["amount"] * 10000)) for one in priced["by_player"]}
+    weights = {p: w for p, w in weights.items() if w > 0} or {p: 1 for p in weights}
+    return _in_proportion(paise, weights)
+
+
+def parse_left(raw):
+    """"5@2027-01-02T05:14,3@..." or [{"player": 5, "left_at": "..."}] as {position: moment}."""
+    if isinstance(raw, str):
+        raw = [dict(zip(("player", "left_at"), one.split("@", 1))) for one in raw.split(",") if one]
+    left = {}
+    for one in raw or []:
+        try:
+            place, moment = int(one["player"]), parse_played_until(one["left_at"])
+        except (KeyError, TypeError, ValueError):
+            place, moment = 0, None
+        if place < 1 or moment is None:
+            raise OvertimeError("Choose the time each player left.")
+        left[place] = moment
+    return left
 
 
 def epp_summary(card):
