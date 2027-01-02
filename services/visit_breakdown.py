@@ -13,13 +13,14 @@ Discounts and refunds are for the whole table and are listed apart.
 A player who checked out before the others (squad_details["player_leaves"], see
 services.player_checkout) is not charged for anything recorded after they left. What
 they paid is taken off their own share, and a share a friend took over is due from the friend.
+Extra time is theirs by the minutes each one stayed (squad_details["extra_shares"]).
 """
 from datetime import datetime, timedelta
 
 from sqlalchemy import text
 
 from db.extensions import db
-from services.player_joins import details_of, joins_of, leaves_of
+from services.player_joins import details_of, extra_shares, joins_of, leaves_of
 
 FOOD = {"additional_meals", "meals_only"}
 PLAY = {"direct", "booking", "pay_at_cafe", "squad", "private", "extra", "kiosk_extension", "extra_controller"}
@@ -161,6 +162,7 @@ def shares(bookings, transactions, players):
                 later.update(join["places"])
         return [p for p in everyone if p not in later] or everyone
 
+    timed = {charge: one["parts"] for b in bookings for charge, one in extra_shares(b["details"]).items()}
     spans = {b["id"]: b for b in bookings}
     food_for = _food_orders(bookings, transactions, everyone)
     first = bookings[0]["id"]
@@ -207,6 +209,13 @@ def shares(bookings, transactions, players):
         span = spans[row["booking_id"]]
         if join:
             line(("join", tuple(people)), paise, kind="joined", positions=people, start=_clock(join["at"]), end=None)
+        elif kind in EXTRA_TIME and timed.get(_root(row)):
+            parts = {p: int(round(a * 100)) for p, a in timed[_root(row)].items() if p in everyone}
+            people = sorted(parts)
+            if max(parts.values()) - min(parts.values()) <= 1:
+                line(("extra", tuple(people)), paise, kind="extra_time", positions=people)
+            else:
+                line(("extra", _root(row)), paise, kind="extra_time", positions=people, parts=parts)
         elif kind in EXTRA_TIME:
             line(("extra", tuple(people)), paise, kind="extra_time", positions=people)
         else:
@@ -214,16 +223,21 @@ def shares(bookings, transactions, players):
                  positions=people, booking_id=span["id"], start=_clock(span["start"]), end=_clock(span["end"]))
 
     # Shared per line, not per payment, so a bill paid in parts never moves a paisa between players.
+    def split(paise, one):
+        if one.get("parts"):
+            return _in_proportion(paise, one["parts"])
+        return _equal(paise, one.get("positions") or [])
+
     for one in lines.values():
-        for place, part in _equal(one["paise"], one.get("positions") or []).items():
+        for place, part in split(one["paise"], one).items():
             owed[place] += part
             ate[place] += part if one["kind"] == "food" else 0
         people = one.get("positions") or []
-        mine = _equal(one["paise"], people)
-        needs = {p: max(0, mine[p] - _equal(one["done"].get(p, 0), people)[p]) for p in people}
+        mine = split(one["paise"], one)
+        needs = {p: max(0, mine[p] - split(one["done"].get(p, 0), one)[p]) for p in people}
         # Money nobody is named for lowers what everyone still has to pay.
         one["left"] = (_in_proportion(one["unpaid"], needs) if one["done"] and one["unpaid"] > 0 and sum(needs.values()) > 0
-                       else _equal(one["unpaid"], people))
+                       else split(one["unpaid"], one))
         for place, part in one["left"].items():
             left[place] += part
 
@@ -276,7 +290,9 @@ def build(bookings, transactions, players, state, ended_at=None):
                      "paying_for": [{"position": place, "amount": paise / 100}
                                     for place, paise in bill["covering"].get(p["position"], {}).items()],
                      **left_early(p["position"])} for p in players],
-        "lines": [{**{k: v for k, v in one.items() if k not in ("paise", "unpaid", "rows", "done", "left")}, "amount": one["paise"] / 100}
+        "lines": [{**{k: v for k, v in one.items() if k not in ("paise", "unpaid", "rows", "done", "left", "parts")}, "amount": one["paise"] / 100,
+                   **({"parts": [{"position": p, "amount": a / 100} for p, a in _in_proportion(one["paise"], one["parts"]).items()]}
+                      if one.get("parts") else {})}
                   for one in bill["lines"]],
         "total": bill["total"] / 100, "due": bill["due"] / 100,
     }
@@ -349,13 +365,13 @@ def _running_extra(vendor_id, visit, players):
     """Extra time played so far and not on the bill yet: {minutes, amount}, with each player's part
     as ``extra`` on their line. Kept out of the totals, because End session is what charges it."""
     from controllers.booking_controller import calculate_gst_breakdown
-    from services.overtime_quote import ist_now
+    from services.overtime_quote import ist_now, player_parts
     from services.player_checkout import running_extra
     extra = running_extra(vendor_id, visit, ist_now())
     if not extra:
         return None
     paise = int(round(calculate_gst_breakdown(vendor_id, extra["amount"])["total_with_tax"] * 100))
-    parts = _equal(paise, [p["position"] for p in players if p["state"] == "playing"])
+    parts = player_parts(extra, paise)
     for player in players:
         player["extra"] = parts.get(player["position"], 0) / 100
-    return {"minutes": extra["minutes"], "amount": paise / 100}
+    return {"minutes": (extra["overtime_seconds"] + 30) // 60, "amount": paise / 100}

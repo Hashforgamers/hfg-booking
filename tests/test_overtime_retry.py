@@ -79,6 +79,7 @@ def _extra_booking_scope(monkeypatch, priced_quote, squad):
     quote_module=ModuleType('services.overtime_quote')
     quote_module.quote=lambda *a,**k:dict(priced_quote)
     quote_module.parse_played_until=lambda v:None
+    quote_module.parse_left=lambda raw:{}
     class OvertimeError(Exception):pass
     quote_module.OvertimeError=OvertimeError
     monkeypatch.setitem(sys.modules,'services.overtime_quote',quote_module)

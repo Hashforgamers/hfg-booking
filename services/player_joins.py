@@ -67,17 +67,33 @@ def _at(value):
         return None
 
 
-def head_counts(details, start, end):
-    """[(until, players)] covering start..end: how many were playing in each part of it."""
-    spans = []
+def extra_shares(details):
+    """{charge: {"until", "parts": {player: rupees}}}: whose extra time a charge was for, when it
+    was not the same for everyone playing."""
+    found = {}
+    shares = details_of(details).get("extra_shares")
+    for charge, one in (shares.items() if isinstance(shares, dict) else ()):
+        try:
+            parts = {int(p): float(a) for p, a in one["parts"].items() if float(a) > 0}
+            if parts:
+                found[int(charge)] = {"until": _at(one.get("until")), "parts": parts}
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return found
+
+
+def present(details, start, end, left=None):
+    """[(until, positions)] covering start..end: who was playing in each part of it.
+    left: {position: moment} of players about to be recorded as gone."""
+    spans = [(place, out, None) for place, out in (left or {}).items()]
     for leave in leaves_of(details):
         out = _at(leave.get("billed_until") or leave.get("left_at"))
         if out:
-            spans.append((out, _at(leave.get("returned_at"))))
-    cuts = sorted({t for span in spans for t in span if t and start < t < end} | {end})
-    total, parts, begin = everyone(details), [], start
+            spans.append((int(leave["position"]), out, _at(leave.get("returned_at"))))
+    cuts = sorted({t for _, out, back in spans for t in (out, back) if t and start < t < end} | {end})
+    parts, begin = [], start
     for cut in cuts:
-        away = sum(1 for out, back in spans if out <= begin and (back is None or back > begin))
-        parts.append((cut, max(1, total - away)))
+        away = {p for p, out, back in spans if out <= begin and (back is None or back > begin)}
+        parts.append((cut, [p for p in range(1, everyone(details) + 1) if p not in away] or [1]))
         begin = cut
     return parts

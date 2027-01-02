@@ -8118,13 +8118,14 @@ def _overtime_controllers_per_hour(booking, vendor_id):
 @require_vendor_permission("booking.manage")
 def booking_overtime_quote(booking_id):
     """Overtime the desk should collect now, priced on the server."""
-    from services.overtime_quote import quote as overtime_quote, parse_played_until, OvertimeError
+    from services.overtime_quote import quote as overtime_quote, parse_left, parse_played_until, OvertimeError
     booking = Booking.query.filter_by(id=booking_id).first()
     if not booking:
         return jsonify(success=False,message='Booking not found'),404
     try:
         result = overtime_quote(db.session, int(g.vendor_id), booking, console_id=request.args.get('console_id'),
                                 played_until=parse_played_until(request.args.get('played_until')),
+                                left=parse_left(request.args.get('left')),
                                 squad_multiplier=_overtime_squad_multiplier(booking, int(g.vendor_id)),
                                 controllers_per_hour=_overtime_controllers_per_hour(booking, int(g.vendor_id)))
     except OvertimeError as exc:
@@ -8244,10 +8245,11 @@ def extra_booking():
                 return jsonify(success=False,code='managed_extension_settlement',runtime_id=managed,
                     message='Use the server session extension settlement; this time is already metered.'),409
         if requested_booking_id is not None and not kiosk_transfer:
-            from services.overtime_quote import quote as overtime_quote, parse_played_until, OvertimeError
+            from services.overtime_quote import quote as overtime_quote, parse_left, parse_played_until, OvertimeError
             try:
+                left = parse_left(data.get('left'))
                 priced = overtime_quote(db.session, vendor_id, primary_booking, console_id=console_number,
-                                        played_until=parse_played_until(data.get('played_until')),
+                                        played_until=parse_played_until(data.get('played_until')), left=left,
                                         squad_multiplier=_overtime_squad_multiplier(primary_booking, vendor_id),
                                         controllers_per_hour=_overtime_controllers_per_hour(primary_booking, vendor_id))
             except OvertimeError as exc:
@@ -8257,6 +8259,10 @@ def extra_booking():
                     message='This session ran more than 3 hours past its end. Confirm when play really ended.'),409
             amount = float(priced['amount'])
             if amount <= 0:
+                if left:
+                    from services.player_checkout import note_left
+                    note_left(vendor_id, primary_booking.id, left, str(reference_id or uuid.uuid4()), actor)
+                    db.session.commit()
                 return jsonify(success=True,message='No overtime to charge',overtime_quote=priced,booking_id=primary_booking.id),200
             if data.get('round_off') is True:
                 # Cafe setting: staff may leave a few extra minutes uncharged. Recorded in
@@ -8383,6 +8389,10 @@ def extra_booking():
         if created_booking:
             BookingService.insert_into_vendor_dashboard_table(transaction.id,console_number,commit=False)
         BookingService.insert_into_vendor_promo_table(transaction.id,console_number,commit=False)
+        if priced and not is_pc_squad and (left or squad_details.get("player_leaves")):
+            # Each player's part of it, for the minutes they stayed.
+            from services.player_checkout import note_left
+            note_left(vendor_id, primary_booking.id, left, str(reference_id or uuid.uuid4()), actor, transaction.id, priced)
         db.session.commit()
 
         if round_off:

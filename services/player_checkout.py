@@ -4,13 +4,18 @@ The session itself goes on. A player who checks out:
 
 * owes what the breakdown shows under their name (services.visit_breakdown): their part of the
   booked time, their food, and extra time up to the minute they left. Booked time is not refunded;
-* pays it now (cash, UPI, card, or a mix), or a friend who is still playing takes it over;
+* pays it now (cash, UPI, card, or a mix), a friend who is still playing takes it over, or it
+  stays on the bill under their name until the end;
 * is not charged for extra time, extensions or shared food recorded after that.
 
 Kept in squad_details["player_leaves"] of every booking of the visit, one entry per player:
 {request_id, position, name, left_at, billed_until, through, paid_by, settles, amount, modes, ...}.
 ``through`` is the visit's last charge when they left; ``settles`` the players whose share of the
 charges up to it is now paid. ``returned_at`` is set when staff put the player back.
+
+Only their own extra time goes on the bill when they leave. What it came to for each player is kept
+in squad_details["extra_shares"], so the bill is the same in whatever order staff check people out,
+and also when everyone is ended together with the time each one left (note_left).
 
 Each player of a PC group has their own station, which is ended on its own. Nothing here commits.
 """
@@ -20,10 +25,11 @@ from sqlalchemy import text
 
 from db.extensions import db
 from services import desk_payments, player_payments
-from services.player_joins import details_of, leaves_of
+from services.player_joins import details_of, extra_shares, leaves_of
 from services.session_players import PlayersError, _iso, _transaction, _write_details, load, roster
 
 KEY = "player_leaves"
+SHARES = "extra_shares"
 
 
 def gone_from(booking_id):
@@ -39,6 +45,8 @@ def copy_leaves(from_id, to_id):
 
     def change(_id, details):
         details.update(enabled=True, player_count=source.get("player_count"), **{KEY: leaves_of(source)})
+        if source.get(SHARES):
+            details[SHARES] = source[SHARES]
         if int(details.get("applied_extra_controller_qty") or 0):
             details["applied_extra_controller_qty"] = max(0, int(source.get("player_count") or 1) - 1)
     _write_details([to_id], change)
@@ -67,11 +75,11 @@ def _left_at(visit, value, now):
     return max(visit["start"], min(moment, now))
 
 
-def _extra_time(vendor_id, visit, left_at, now):
-    """Extra time played up to left_at and not on the bill yet, for everyone who was playing."""
+def _priced(vendor_id, visit, until, now):
+    """The quote for extra time up to ``until``. None when there is none or the station meters it."""
     from controllers import booking_controller as bc
     from services.overtime_quote import OvertimeError, quote
-    if left_at <= visit["end"]:
+    if until <= visit["end"]:
         return None
     if db.session.execute(text("SELECT to_regclass('kiosk_runtime_sessions')")).scalar() and db.session.execute(text(
             """SELECT 1 FROM kiosk_runtime_sessions WHERE vendor_id=:v AND source_kind='booking' AND console_id=:c
@@ -79,21 +87,31 @@ def _extra_time(vendor_id, visit, left_at, now):
             {"v": int(vendor_id), "c": visit["console_id"], "b": visit["booking"].id}).scalar():
         return None  # metered by the station itself
     try:
-        priced = quote(db.session, vendor_id, visit["booking"], console_id=visit["console_id"], played_until=left_at, now=now,
-                       controllers_per_hour=bc._overtime_controllers_per_hour(visit["booking"], vendor_id))
+        return quote(db.session, vendor_id, visit["booking"], console_id=visit["console_id"], played_until=until, now=now,
+                     controllers_per_hour=bc._overtime_controllers_per_hour(visit["booking"], vendor_id))
     except OvertimeError as error:
         raise PlayersError(error.message, error.status)
-    if priced["amount"] <= 0:
+
+
+def _extra_time(vendor_id, visit, positions, left_at, now):
+    """These players' own extra time up to left_at, as far as it is not on the bill yet."""
+    from services.extra_time_setting import can_round_off
+    priced = _priced(vendor_id, visit, left_at, now)
+    parts = {one["position"]: round(one["amount"], 2) for one in (priced or {}).get("by_player", [])
+             if one["position"] in positions and one["amount"] >= 0.01}
+    if not parts:
         return None
-    return {"amount": priced["amount"], "minutes": (priced["overtime_seconds"] + 30) // 60, "can_round_off": priced["can_round_off"]}
+    return {"amount": round(sum(parts.values()), 2), "minutes": (priced["overtime_seconds"] + 30) // 60, "parts": parts,
+            "can_round_off": can_round_off(priced["overtime_seconds"], priced["round_off_limit_minutes"])}
 
 
 def running_extra(vendor_id, visit, now):
     """Extra time so far, to show on a running session. None when there is none or it can't be priced."""
     try:
-        return _extra_time(vendor_id, visit, now, now)
+        priced = _priced(vendor_id, visit, now, now)
     except PlayersError:
         return None
+    return priced if priced and priced["amount"] > 0 else None
 
 
 def _shares(vendor_id, visit, extra=None):
@@ -112,6 +130,8 @@ def _shares(vendor_id, visit, extra=None):
                      "total_with_tax": calculate_gst_breakdown(vendor_id, extra["amount"])["total_with_tax"], "created_at": datetime.utcnow()})
     bookings = [{"id": b.id, "start": visit["start"], "end": visit["end"], "details": details_of(b.squad_details)}
                 for b in Booking.query.filter(Booking.id.in_(visit["ids"])).order_by(Booking.id)]
+    if extra:
+        bookings[0]["details"][SHARES] = {**(bookings[0]["details"].get(SHARES) or {}), str(rows[-1]["id"]): {"parts": extra["parts"]}}
     return vb.shares(bookings, rows, roster(visit))
 
 
@@ -134,8 +154,8 @@ def _check(vendor_id, visit, positions):
         raise PlayersError("That is everyone. End the session instead.", 409, "last_player")
 
 
-def _extra_for(vendor_id, visit, left_at, now, round_off):
-    extra = _extra_time(vendor_id, visit, left_at, now)
+def _extra_for(vendor_id, visit, positions, left_at, now, round_off):
+    extra = _extra_time(vendor_id, visit, positions, left_at, now)
     if extra and round_off:
         if not extra["can_round_off"]:
             raise PlayersError("This extra time is over your round off limit. Refresh and try again.", 409, "round_off_not_allowed")
@@ -158,11 +178,11 @@ def quote_checkout(vendor_id, booking_id, positions, left_at=None, round_off=Fal
     visit = load(vendor_id, booking_id)
     _check(vendor_id, visit, positions)
     moment = _left_at(visit, left_at, now)
-    found, extra = _extra_for(vendor_id, visit, moment, now, round_off)
+    found, extra = _extra_for(vendor_id, visit, positions, moment, now, round_off)
     bill = _shares(vendor_id, visit, extra)
     people = {p["position"]: p for p in roster(visit)}
     return {"left_at": _iso(moment), "booked_start": _iso(visit["start"]), "booked_end": _iso(visit["end"]), "server_time": _iso(now),
-            "extra_time": found,
+            "extra_time": {k: found[k] for k in ("amount", "minutes", "can_round_off")} if found else None,
             "players": [{"position": p, "name": people[p]["name"], "amount": bill["owed"][p] / 100, "food": bill["ate"][p] / 100,
                          "due": bill["left"][p] / 100,
                          "paying_for": [{"position": q, "amount": a / 100} for q, a in bill["covering"].get(p, {}).items()]}
@@ -211,7 +231,7 @@ def _collect(vendor_id, bill, covered, actor, due):
 
 def check_out(vendor_id, booking_id, data, actor, now=None):
     """Record that these players left. Body: {players:[2], left_at, round_off, request_id, expected_total,
-    payments:[{mode, amount, player?}]} or {..., paid_by: 1}."""
+    payments:[{mode, amount, player?}]}, {..., paid_by: 1}, or {..., pay_later: true} to leave it on the bill until the end."""
     from services import visit_breakdown as vb
     from services.overtime_quote import ist_now
     from models.user import User
@@ -226,7 +246,7 @@ def check_out(vendor_id, booking_id, data, actor, now=None):
         return {"already_recorded": True, "collected": 0, "players": roster(visit), "playing": visit["playing"]}
     _check(vendor_id, visit, positions)
     moment = _left_at(visit, data.get("left_at"), now)
-    _found, extra = _extra_for(vendor_id, visit, moment, now, data.get("round_off") is True)
+    _found, extra = _extra_for(vendor_id, visit, positions, moment, now, data.get("round_off") is True)
     due = _to_pay(_shares(vendor_id, visit, extra), positions)
     try:
         expected = desk_payments.to_paise(data.get("expected_total"))
@@ -240,6 +260,8 @@ def check_out(vendor_id, booking_id, data, actor, now=None):
         if isinstance(friend, bool) or not isinstance(friend, int) or friend in positions or friend in visit["gone"] or not 1 <= friend <= visit["count"]:
             raise PlayersError("Choose a friend who is still playing.", code="invalid_paid_by")
         parts = None
+    elif data.get("pay_later") is True:
+        parts = None
     else:
         try:
             parts = desk_payments.parse_parts(data.get("payments")) if due else None
@@ -250,9 +272,12 @@ def check_out(vendor_id, booking_id, data, actor, now=None):
         except desk_payments.PaymentError as error:
             raise PlayersError(error.message, error.status, "payment_required")
 
+    added = {}
     if extra:
         user = db.session.get(User, visit["booking"].user_id) if visit["booking"].user_id else None
-        _transaction(vendor_id, visit, user, actor, "pay_at_cafe", "extra", gaming=extra["amount"])
+        charge = _transaction(vendor_id, visit, user, actor, "pay_at_cafe", "extra", gaming=extra["amount"])
+        added = {str(charge.id): {"until": _iso(moment), "parts": {str(p): a for p, a in extra["parts"].items()}}}
+        _keep_shares(visit, added)
     through = max([r["id"] for r in vb.charges_of(vendor_id, visit["ids"])], default=0)
     bill = _shares(vendor_id, visit)
     pays = vb.who_pays(bill["leaves"])
@@ -268,7 +293,7 @@ def check_out(vendor_id, booking_id, data, actor, now=None):
     names = {p["position"]: p["name"] for p in roster(visit)}
     entries = [{"request_id": request_id, "position": p, "name": names.get(p), "left_at": _iso(moment),
                 "billed_until": _iso(min(moment, visit["end"]) if _found and not extra else moment), "through": through,
-                "paid_by": friend, "settles": [] if friend else covered[p], "amount": bill["left"][p] / 100,
+                "paid_by": friend, "settles": [] if friend or (due and not parts) else covered[p], "amount": bill["left"][p] / 100,
                 "modes": sorted(parts) if parts else [], "staff_name": actor.get("staff_name"),
                 "recorded_at": datetime.utcnow().isoformat() + "Z"} for p in positions]
     _save(visit, lambda old: old + entries)
@@ -296,6 +321,33 @@ def _name_payers(rows, shares, parts):
                 share["paise"] -= use
                 room[share["mode"]] -= use
         player_payments._save(booking_id, mine, lambda e: True)
+
+
+def _keep_shares(visit, added):
+    def change(_id, details):
+        details[SHARES] = {**(details.get(SHARES) or {}), **added}
+    _write_details(visit["ids"], change)
+    db.session.flush()
+    db.session.expire_all()
+
+
+def note_left(vendor_id, booking_id, left, request_id, actor, charge_id=None, priced=None):
+    """End session: when each of ``left`` stopped playing, and whose extra time the charge just made was."""
+    from services import visit_breakdown as vb
+    from services.overtime_quote import player_parts
+    visit = load(vendor_id, booking_id)
+    left = {p: max(visit["start"], at) for p, at in left.items() if 1 <= p <= visit["count"] and p not in visit["gone"]}
+    if charge_id and priced and (left or any(leaves_of(d) for d in visit["all_details"])):
+        parts = {str(p): paise / 100 for p, paise in player_parts(priced).items()}
+        _keep_shares(visit, {str(charge_id): {"until": priced["priced_until"], "parts": parts}})
+    if not left:
+        return
+    through = max([r["id"] for r in vb.charges_of(vendor_id, visit["ids"])], default=0)
+    names = {p["position"]: p["name"] for p in roster(visit)}
+    entries = [{"request_id": request_id, "position": p, "name": names.get(p), "left_at": _iso(at), "billed_until": _iso(at),
+                "through": through, "paid_by": None, "settles": [], "amount": None, "modes": [], "staff_name": actor.get("staff_name"),
+                "recorded_at": datetime.utcnow().isoformat() + "Z"} for p, at in sorted(left.items())]
+    _save(visit, lambda old: old + entries)
 
 
 def _save(visit, change_list):
