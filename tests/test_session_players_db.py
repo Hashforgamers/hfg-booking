@@ -773,3 +773,22 @@ def test_check_out_refusals_change_nothing(env):
     env.run("UPDATE cafe_staff_shifts SET closed_at=now()"); env.db.session.commit()
     assert send(bid, payments=[{"mode": "cash", "amount": 140}]).status_code in (403, 409)
     assert due(env, bid) == 280 and "player_leaves" not in env.details(bid)
+
+
+def test_running_extra_time_shows_each_playing_players_part(env):
+    leave, look = _leaver(env)
+    bid = env.start(players=3, elapsed=30, members=NAMED)
+    assert look(bid)["extra_now"] is None
+    booked_end = env.rows("SELECT date+end_time t FROM vendor_1_dashboard WHERE book_id=:b", b=bid)[0]["t"]
+    env.run("UPDATE vendor_1_dashboard SET start_time=start_time-interval '45 minutes', end_time=end_time-interval '45 minutes' WHERE book_id=:b", b=bid)
+    env.db.session.commit()
+    visit = look(bid)  # 15 minutes over, Rs 140 an hour each
+    assert visit["extra_now"]["minutes"] in (15, 16) and 105 <= visit["extra_now"]["amount"] <= 114, visit["extra_now"]
+    assert len({p["extra"] for p in visit["players"]}) <= 2 and sum(p["extra"] for p in visit["players"]) == pytest.approx(visit["extra_now"]["amount"])
+    assert visit["total"] == visit["due"] == 420  # charged by End session, not by looking
+    # Left when the booked time ended: none of it is theirs, and the other two pay only for themselves.
+    made, total, _ = leave(bid, 2, mode="upi", left_at=(booked_end - timedelta(minutes=45)).isoformat())
+    assert made.status_code == 200 and total == 140, made.json
+    visit = look(bid)
+    assert visit["players"][1]["extra"] == 0 and 70 <= visit["extra_now"]["amount"] <= 76
+    assert visit["players"][0]["extra"] == pytest.approx(visit["players"][2]["extra"], abs=0.01) == visit["extra_now"]["amount"] / 2

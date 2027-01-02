@@ -340,4 +340,22 @@ def visit_breakdown(vendor_id, booking_id, with_ids=()):
         stops.append(_moment(stop) if stop else None)
     members = member_rows(ids, int(booking_id))
     players = player_slots(max(player_count(b["details"]) for b in bookings), members, captain_of(user_id))
-    return build(bookings, charges_of(vendor_id, ids), players, state, max((s for s in stops if s), default=None))
+    result = build(bookings, charges_of(vendor_id, ids), players, state, max((s for s in stops if s), default=None))
+    result["extra_now"] = _running_extra(vendor_id, visit, result["players"]) if state == "playing" else None
+    return result
+
+
+def _running_extra(vendor_id, visit, players):
+    """Extra time played so far and not on the bill yet: {minutes, amount}, with each player's part
+    as ``extra`` on their line. Kept out of the totals, because End session is what charges it."""
+    from controllers.booking_controller import calculate_gst_breakdown
+    from services.overtime_quote import ist_now
+    from services.player_checkout import running_extra
+    extra = running_extra(vendor_id, visit, ist_now())
+    if not extra:
+        return None
+    paise = int(round(calculate_gst_breakdown(vendor_id, extra["amount"])["total_with_tax"] * 100))
+    parts = _equal(paise, [p["position"] for p in players if p["state"] == "playing"])
+    for player in players:
+        player["extra"] = parts.get(player["position"], 0) / 100
+    return {"minutes": extra["minutes"], "amount": paise / 100}

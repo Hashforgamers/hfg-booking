@@ -88,6 +88,14 @@ def _extra_time(vendor_id, visit, left_at, now):
     return {"amount": priced["amount"], "minutes": (priced["overtime_seconds"] + 30) // 60, "can_round_off": priced["can_round_off"]}
 
 
+def running_extra(vendor_id, visit, now):
+    """Extra time so far, to show on a running session. None when there is none or it can't be priced."""
+    try:
+        return _extra_time(vendor_id, visit, now, now)
+    except PlayersError:
+        return None
+
+
 def _shares(vendor_id, visit, extra=None):
     """The visit's shares. ``extra``: extra time about to be added, as if it were on the bill."""
     from controllers.booking_controller import calculate_gst_breakdown
